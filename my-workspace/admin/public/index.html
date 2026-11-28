@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#090a0f">
   <title>Pi Admin · 本地管理中心</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" href="/icons/icon-192.png">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -141,6 +144,14 @@
           <button data-theme-value="dark" title="深色"><svg class="icon"><use href="#i-moon"/></svg></button>
           <button data-theme-value="light" title="浅色"><svg class="icon"><use href="#i-sun"/></svg></button>
           <button data-theme-value="auto" title="自动"><svg class="icon"><use href="#i-monitor"/></svg></button>
+        </div>
+        <div class="palette-wrap">
+          <button id="paletteBtn" class="icon-btn palette-btn" title="主题配色" aria-label="主题配色" aria-expanded="false"><span class="palette-swatch" id="paletteSwatch"></span></button>
+          <div id="palettePop" class="palette-pop hidden" role="dialog" aria-label="选择主题配色">
+            <div class="palette-pop-head">主题配色</div>
+            <div class="palette-pop-list" id="paletteList"></div>
+            <div class="palette-pop-tip">仅改变主色调，不影响主题明暗</div>
+          </div>
         </div>
         <select id="themeSelect" class="hidden" aria-hidden="true"><option value="dark">dark</option><option value="light">light</option><option value="auto">auto</option></select>
       </div>
@@ -497,6 +508,23 @@
         <div class="panel">
           <div class="panel-head"><h2>定时任务</h2><span class="badge" id="triggerCount">—</span></div>
           <div class="panel-body no-pad"><div id="triggerList"></div></div>
+        </div>
+        <div class="panel task-timeout-panel">
+          <div class="panel-head"><h2>执行超时</h2><span class="badge" id="taskTimeoutSource">—</span></div>
+          <div class="panel-body">
+            <div class="task-timeout-row">
+              <div class="task-timeout-info">
+                <b>任务最长执行时间</b>
+                <small>超时后自动中止并标记失败，防止任务无限运行。对群聊回应、自主工作、Redmine 工单等所有任务生效。</small>
+              </div>
+              <div class="task-timeout-control">
+                <input type="number" id="taskTimeoutMinutes" min="1" max="1440" step="1" value="8"/>
+                <span>分钟</span>
+                <button class="btn primary btn-sm" onclick="saveTaskTimeout()"><svg class="icon"><use href="#i-save"/></svg>保存</button>
+              </div>
+            </div>
+            <p class="task-timeout-hint" id="taskTimeoutHint">默认 8 分钟，可设 1–1440 分钟。修改后新执行的任务生效。</p>
+          </div>
         </div>
         <div class="notice small"><span class="notice-icon"><svg class="icon"><use href="#i-info"/></svg></span><div><strong>建议</strong><p>先用对话验证任务稳定后再设为自主工作。调度器每 30 秒扫描一次，服务需保持运行。</p></div></div>
       </section>
@@ -1458,6 +1486,31 @@
   </div>
 </div>
 
+<!-- ===== 浮动消息中心 + 任务监控：右下角管家上方 ===== -->
+<button id="msgCenterFab" class="mc-fab" title="消息中心与任务监控（M 键唤起）" aria-label="打开消息中心" aria-expanded="false" onclick="toggleMsgCenter()">
+  <svg class="icon"><use href="#i-inbox"/></svg>
+  <span id="mcFabBadge" class="mc-fab-badge hidden"></span>
+</button>
+
+<section id="msgCenterPanel" class="mc-panel hidden" role="dialog" aria-label="消息中心与任务监控">
+  <header class="mc-head">
+    <div class="mc-head-title"><svg class="icon"><use href="#i-inbox"/></svg><b>消息中心</b></div>
+    <div class="mc-head-actions">
+      <button class="bf-icon-btn" onclick="mcMarkAllRead()" title="全部已读" aria-label="全部已读"><svg class="icon"><use href="#i-check"/></svg></button>
+      <button class="bf-icon-btn" onclick="mcCleanExpired()" title="清理过期" aria-label="清理过期"><svg class="icon"><use href="#i-trash"/></svg></button>
+      <button class="bf-icon-btn" onclick="closeMsgCenter()" title="关闭（Esc）" aria-label="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+  </header>
+  <div class="mc-tabs">
+    <button class="mc-tab active" data-mctab="messages" onclick="mcSwitchTab('messages')">消息 <span id="mcTabMsgCount" class="mc-tab-count hidden">0</span></button>
+    <button class="mc-tab" data-mctab="monitor" onclick="mcSwitchTab('monitor')">任务监控</button>
+  </div>
+  <div id="mcBody" class="mc-body"></div>
+  <footer class="mc-foot">
+    <span id="mcFootHint">未读 0 · 消息保留 24 小时</span>
+  </footer>
+</section>
+
 <!-- ===== 浮动管家：右下角随时召唤，不打断当前页面 ===== -->
 <button id="butlerFab" class="butler-fab" title="Pi 管家（可拖动 · B 键唤起）" aria-label="打开管家" aria-expanded="false">
   <svg class="icon"><use href="#i-bot"/></svg>
@@ -1512,6 +1565,10 @@
     <div class="confirm-body">
       <p class="confirm-message" id="confirmMessage"></p>
       <p class="confirm-detail" id="confirmDetail"></p>
+      <div class="confirm-input-row hidden" id="confirmInputRow">
+        <label id="confirmInputLabel"></label>
+        <input type="text" id="confirmInput" maxlength="80" autocomplete="off">
+      </div>
     </div>
     <div class="confirm-foot">
       <span class="confirm-safe" id="confirmSafe"><svg class="icon"><use href="#i-shield"/></svg><span id="confirmSafeText">原文件会先自动备份</span></span>
@@ -1528,5 +1585,10 @@
 
 <div id="toast" class="toast"><svg class="icon toast-icon"><use href="#i-info"/></svg><span id="toastText"></span></div>
 <script src="/app.js"></script>
+<script>
+if ("serviceWorker" in navigator && ["localhost", "127.0.0.1"].includes(location.hostname)) {
+  navigator.serviceWorker.register("/sw.js").catch(function () {});
+}
+</script>
 </body>
 </html>

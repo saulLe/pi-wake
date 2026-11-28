@@ -8,8 +8,17 @@
 .unlock-state.json
 .session-retention.json
 .session-retention-log.json
+.task-settings.json
 .china-holidays.json
 .usd-cny-rate.json
 
 # WorkBuddy 免密钥桥接凭据（应用公钥，按环境配置，不入库）
 .wb-bridge.json
+
+# 桌面启动器图标生成中间物（gen_icon.py 可随时重建）
+desktop/iconset.iconset/
+.desktop-launcher.log
+
+# Python 语法校验缓存
+__pycache__/
+*.pyc

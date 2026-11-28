@@ -51,6 +51,10 @@ const SESSION_DIR = join(AGENT_DIR, "sessions");
 // 会话自动清理：配置与日志独立于 Pi 自己的 settings.json，避免污染上游配置
 const SESSION_RETENTION_FILE = join(__dirname, ".session-retention.json");
 const SESSION_RETENTION_LOG = join(__dirname, ".session-retention-log.json");
+// 任务执行超时：独立于 Pi 配置，默认 8 分钟，可在「自主工作」页调整或环境变量覆盖
+const TASK_SETTINGS_FILE = join(__dirname, ".task-settings.json");
+const TASK_TIMEOUT_DEFAULT_MIN = 8;
+const TASK_TIMEOUT_MIN_ENV = "PI_ADMIN_TASK_TIMEOUT_MIN";
 // Token 费用：Pi 的 usage.cost 固定为 USD，展示时统一折算人民币；汇率每日从公开接口拉取并本地缓存
 const FX_RATE_FILE = join(__dirname, ".usd-cny-rate.json");
 const FX_TTL_MS = 6 * 60 * 60 * 1000;
@@ -86,6 +90,8 @@ const ORG_PROJECTS_FILE = join(ORG_DIR, "projects.json");
 // 群 SOP：流程模板库 + 运行实例库
 const ORG_SOPS_FILE = join(ORG_DIR, "sops.json");
 const ORG_SOP_RUNS_FILE = join(ORG_DIR, "sop-runs.json");
+// 群聊会话：一个群可开多条独立群聊，各自频道隔离
+const ORG_GROUP_CHATS_FILE = join(ORG_DIR, "group-chats.json");
 // 员工累计用量账本：会话里的 usage 是唯一计数源（群聊/任务会话也写在这里），避免与群消息重复统计
 const ORG_EMPLOYEE_USAGE_FILE = join(ORG_DIR, "employee-usage.json");
 
@@ -775,6 +781,18 @@ function autoTaskSessionFiles() {
 // ---------- 会话自动清理 ----------
 // 默认关闭。开启后按「会话文件最后修改时间」清理 N 天未更新的会话，真正删除以释放空间。
 // 三重保护：管家固定会话、当前正在 RPC 对话的会话、最近 minKeep 条（无论是否过期）。
+/** 任务执行超时配置：环境变量优先 > 配置文件 > 默认 8 分钟；单位分钟，范围 1-1440 */
+function readTaskSettings() {
+  const c = readJsonSafe(TASK_SETTINGS_FILE, {});
+  const envMin = Number(process.env[TASK_TIMEOUT_MIN_ENV]);
+  const fileMin = Number(c.timeoutMinutes);
+  const raw = Number.isFinite(envMin) && envMin > 0 ? envMin
+    : Number.isFinite(fileMin) && fileMin > 0 ? fileMin
+    : TASK_TIMEOUT_DEFAULT_MIN;
+  const timeoutMinutes = Math.min(1440, Math.max(1, raw));
+  return { timeoutMinutes, source: Number.isFinite(envMin) && envMin > 0 ? "env" : Number.isFinite(fileMin) && fileMin > 0 ? "file" : "default" };
+}
+
 const RETENTION_DEFAULTS = { enabled: false, days: 30, minKeep: 3 };
 
 function readRetentionConfig() {
@@ -874,6 +892,13 @@ function collectSessions() {
   if (!existsSync(SESSION_DIR)) return [];
   const out = [];
   const autoFiles = autoTaskSessionFiles();
+  // 会话 → 任务卡反查：给会话卡片提供状态色点；执行中优先按运行时判断，保证实时
+  const tasksBySession = new Map();
+  try {
+    for (const t of listOrgTasks()) {
+      if (t.sessionFile) tasksBySession.set(resolve(t.sessionFile), t);
+    }
+  } catch {}
   try {
     const dirs = readdirSync(SESSION_DIR, { withFileTypes: true }).filter((d) => d.isDirectory());
     for (const d of dirs) {
@@ -953,6 +978,14 @@ function collectSessions() {
           // 归属员工：从 cwd（org/workspaces/emp-xxx）或会话目录名解析
           const empId = (header.cwd || "").match(/org[\\/]workspaces[\\/](emp-[a-z0-9]+)/)?.[1]
             || d.name.match(/org-workspaces-(emp-[a-z0-9]+)/)?.[1] || null;
+          const linkedTask = tasksBySession.get(resolve(p)) || null;
+          // 会话级实时运行状态：只要该会话此刻在跑 Pi（普通对话/任务会话都算），
+          // 就优先显示"执行中"，覆盖任务卡终态——例如任务已 done 但用户又在该会话追问。
+          const chatRunning = !!chatSessions.get(resolve(p))?.running;
+          const liveStatus = chatRunning ? "doing"
+            : linkedTask ? (runningTasks.has(linkedTask.id) ? "doing" : (linkedTask.status || ""))
+            : msgCount > 1 ? "done"   // 普通对话已有往来且当前空闲 → 视为完成
+            : "";
           out.push({
             file: p,
             id: header.id || f.replace(/\.jsonl$/, ""),
@@ -963,6 +996,12 @@ function collectSessions() {
             // 只认触发器任务反查：老会话里先前写入的 origin=auto 不可信
             // （Redmine 派发的工单会话曾被统一标成 auto），这里按当前规则重新归类
             origin: autoFiles.has(resolve(p)) ? "auto" : "chat",
+            // 关联任务状态：前端只用颜色点展示，悬停看具体状态名
+            taskId: linkedTask?.id || "",
+            taskStatus: liveStatus,
+            taskState: TASK_VIEW_STATE[liveStatus] || "",
+            // 会话此刻是否正在跑 Pi：普通对话没有任务卡，靠这个显示"执行中"色点
+            chatRunning,
             name: friendlySessionName(sessionName) || userText || f,
             preview: userText,
             version: header.version || 1,
@@ -1638,7 +1677,13 @@ function writeOrgFile(path, data) {
 
 // ---------- P2+ 协作数据层 ----------
 const genId = (prefix) => `${prefix}_${Date.now().toString(36)}${randomUUID().slice(0, 6)}`;
-const TASK_STATUSES = ["todo", "doing", "review", "done", "blocked", "cancelled"];
+const TASK_STATUSES = ["todo", "doing", "review", "done", "blocked", "cancelled", "timeout", "failed", "aborted"];
+// 会话卡片/看板给「人」看的状态：review/blocked 都归入"待确认（需要我处理）"，
+// 异常终态从 blocked 拆出，避免超时、报错、手动中止混在一起分不清。
+const TASK_VIEW_STATE = {
+  todo: "待执行", doing: "执行中", review: "待确认", done: "执行完成",
+  blocked: "受阻", timeout: "已超时", failed: "执行失败", aborted: "已中止", cancelled: "已取消",
+};
 const MEM_TYPES = ["identity", "preference", "project", "rule", "feedback"];
 
 function listOrgTasks() {
@@ -1689,15 +1734,15 @@ function listSopRuns() {
 function saveSopRuns(runs) { return writeOrgFile(ORG_SOP_RUNS_FILE, runs); }
 /** 一个群最多同时跑几条 SOP（防止误操作无限堆积）；已结束的不占名额 */
 const MAX_ACTIVE_SOP_RUNS = 5;
-/** 群当前所有活跃流程（running / blocked），最新启动的排前面 */
-function getActiveSopRuns(groupId) {
+/** 群当前所有活跃流程（running / blocked），最新启动的排前面；可按 chatId 隔离到某条群聊会话 */
+function getActiveSopRuns(groupId, chatId = null) {
   return listSopRuns()
-    .filter((r) => r.groupId === groupId && ["running", "blocked"].includes(r.status))
+    .filter((r) => r.groupId === groupId && (chatId === null || (r.chatId || MAIN_CHAT_ID) === chatId) && ["running", "blocked"].includes(r.status))
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
 }
 /** 兼容旧调用：取最新一条活跃流程 */
-function getActiveSopRun(groupId) {
-  return getActiveSopRuns(groupId)[0] || null;
+function getActiveSopRun(groupId, chatId = null) {
+  return getActiveSopRuns(groupId, chatId)[0] || null;
 }
 /**
  * 找步骤负责人：显式 assignee > role 精确匹配（群内优先，其次全组织） > 群 leader 兜底。
@@ -1748,6 +1793,62 @@ function saveEmployeeMemory(id, items) {
   return writeOrgFile(memoryPath(id), items);
 }
 
+// ---------- 群聊会话（一群多聊）----------
+// 默认会话 id 约定为 "main"，频道保持 `group:<群ID>`，历史消息零迁移；
+// 新建会话用 `group:<群ID>#<chatId>`，消息/SOP/任务回写都按频道隔离。
+const MAIN_CHAT_ID = "main";
+function groupChatChannel(groupId, chatId) {
+  const c = String(chatId || MAIN_CHAT_ID);
+  return c === MAIN_CHAT_ID ? `group:${groupId}` : `group:${groupId}#${c}`;
+}
+function parseGroupChatChannel(channel) {
+  const m = String(channel || "").match(/^group:([^#]+)(?:#(.+))?$/);
+  if (!m) return null;
+  return { groupId: m[1], chatId: m[2] || MAIN_CHAT_ID };
+}
+function listGroupChats() {
+  const data = readOrgJson(ORG_GROUP_CHATS_FILE, []);
+  return Array.isArray(data) ? data : [];
+}
+function saveGroupChats(list) { return writeOrgFile(ORG_GROUP_CHATS_FILE, list); }
+/** 取某群的会话列表；老群没有配置时自动补一条 main 会话（不改历史消息） */
+function groupChatsFor(groupId) {
+  const all = listGroupChats();
+  let mine = all.filter((c) => c.groupId === groupId);
+  if (!mine.some((c) => c.id === MAIN_CHAT_ID)) {
+    mine = [{ id: MAIN_CHAT_ID, groupId, name: "群聊", channel: `group:${groupId}`, createdAt: now(), system: true }, ...mine];
+    saveGroupChats([...all.filter((c) => c.groupId !== groupId), ...mine]);
+  }
+  return mine.sort((a, b) => Number(!!b.system) - Number(!!a.system) || String(a.createdAt).localeCompare(String(b.createdAt)));
+}
+function getGroupChat(groupId, chatId) {
+  const c = String(chatId || MAIN_CHAT_ID);
+  return groupChatsFor(groupId).find((x) => x.id === c) || null;
+}
+/** 删除会话：连带删除该频道的消息、SOP 实例与相关任务，避免孤儿数据 */
+function deleteGroupChatCascade(groupId, chatId) {
+  const c = String(chatId || MAIN_CHAT_ID);
+  if (c === MAIN_CHAT_ID) throw Object.assign(new Error("默认群聊不能删除"), { status: 400 });
+  const chat = getGroupChat(groupId, c);
+  if (!chat) throw Object.assign(new Error("群聊会话不存在"), { status: 404 });
+  const channel = groupChatChannel(groupId, c);
+  // 消息：重写 JSONL，剔除该频道
+  if (existsSync(ORG_MESSAGES_FILE)) {
+    const keep = readFileSync(ORG_MESSAGES_FILE, "utf8").split("\n").filter(Boolean)
+      .filter((line) => { try { return JSON.parse(line).channel !== channel; } catch { return true; } });
+    mkdirSync(dirname(ORG_MESSAGES_FILE), { recursive: true });
+    writeFileSync(ORG_MESSAGES_FILE, keep.length ? keep.join("\n") + "\n" : "", "utf8");
+  }
+  // SOP 实例与任务：按环境变量/字段剔除该会话
+  const runs = listSopRuns().filter((r) => !(r.groupId === groupId && (r.chatId || MAIN_CHAT_ID) === c));
+  saveSopRuns(runs);
+  const tasks = listOrgTasks().filter((t) => !(t.groupId === groupId && (t.chatId || MAIN_CHAT_ID) === c));
+  saveOrgTasks(tasks);
+  const all = listGroupChats().filter((x) => !(x.groupId === groupId && x.id === c));
+  saveGroupChats(all);
+  return { channel, deleted: 1 };
+}
+
 /** 追加一条 JSONL 消息（组织消息总线） */
 function appendOrgMessage(msg) {
   mkdirSync(dirname(ORG_MESSAGES_FILE), { recursive: true });
@@ -1781,6 +1882,8 @@ function normalizeTask(body, existing = {}) {
     acceptance: String(body.acceptance ?? existing.acceptance ?? "").trim(),
     assignee: String(body.assignee ?? existing.assignee ?? "").trim(),
     groupId: String(body.groupId ?? existing.groupId ?? "").trim(),
+    // 群聊会话 id：群聊来源的任务回写到对应会话频道；空表示默认 main
+    chatId: String(body.chatId ?? existing.chatId ?? "").trim(),
     priority: ["low", "medium", "high", "urgent"].includes(body.priority) ? body.priority : existing.priority || "medium",
     status,
     source: String(body.source ?? existing.source ?? "manual"),
@@ -1901,11 +2004,9 @@ function buildEmployeeSystemPrompt(employee) {
     employee.reportsTo ? `- 汇报对象：${employee.reportsTo}` : "- 汇报对象：无",
     ``,
     `# 工作模型`,
-    task.model
-      ? `- 本次任务已由调度器指定模型：${task.model}（请勿自行切换，按既定模型执行）`
-      : employee.model?.id
-        ? `- 优先使用模型：${employee.model.provider || "默认 Provider"} / ${employee.model.id}`
-        : "- 模型：跟随 Pi 当前默认配置",
+    employee.model?.id
+      ? `- 优先使用模型：${employee.model.provider || "默认 Provider"} / ${employee.model.id}`
+      : "- 模型：跟随 Pi 当前默认配置",
     ``,
     `# 可用技能（含部门继承）`,
     skillsPromptBlock(employee),
@@ -2102,6 +2203,8 @@ function getChatSession(file, envOverrides = {}) {
       } else if (rec.type === "message_start" && rec.message?.role === "assistant") {
         ctx.running = true;
         chatBroadcast(ctx, "run_start", {});
+        // 会话级执行状态广播：让会话中心卡片实时显示"执行中"色点（无需刷新）
+        try { orgEmit("chat_run_state", { file, running: true }); } catch {}
       } else if (rec.type === "message_update" && rec.assistantMessageEvent?.type === "text_delta") {
         chatBroadcast(ctx, "delta", { text: rec.assistantMessageEvent.delta });
         try { ctx.taskSSE?.("delta", { text: rec.assistantMessageEvent.delta }); } catch {}
@@ -2138,9 +2241,13 @@ function getChatSession(file, envOverrides = {}) {
         } catch (e) { console.error("[employee-usage] record failed:", e.message); }
         chatBroadcast(ctx, "message_end", payload);
         try { dispatchTaskEvent(ctx, "message_end", payload); } catch {}
+        // WorkBuddy 桥接是非流式聚合：没有 text_delta，完整文本只在 message_end 到达。
+        // 这里补发一次 delta，让群聊等场景能提前把文本显示出来（不再只看到"正在回应"）。
+        if (text) { try { ctx.taskSSE?.("delta", { text, final: true }); } catch {} }
       } else if (rec.type === "agent_settled") {
         ctx.running = false;
         chatBroadcast(ctx, "run_end", { aborted: !!rec.aborted });
+        try { orgEmit("chat_run_state", { file, running: false }); } catch {}
         try { dispatchTaskEvent(ctx, "run_end", { aborted: !!rec.aborted }); } catch {}
       } else if (rec.type === "session_info_changed" && rec.name) {
         chatBroadcast(ctx, "renamed", { name: rec.name });
@@ -2151,6 +2258,7 @@ function getChatSession(file, envOverrides = {}) {
   child.on("exit", (code) => {
     if (chatSessions.get(file) === ctx) {
       chatSessions.delete(file);
+      try { orgEmit("chat_run_state", { file, running: false }); } catch {}
       chatBroadcast(ctx, "process_exit", { code });
       for (const res of ctx.clients) { try { res.end(); } catch {} }
       ctx.clients.clear();
@@ -2192,6 +2300,7 @@ function buildTaskPrompt(task, employee) {
     task.tags?.length ? `## 标签\n${task.tags.join("、")}` : "",
     ``,
     `请以「${employee.name}」（${employee.role || "员工"}）的身份完成这个任务。`,
+    task.model ? `- 本次任务已由调度器指定模型：${task.model}（请勿自行切换，按既定模型执行）` : "",
     `## 执行边界`,
     `- 你的工作目录是当前目录（员工专属工作区）。只在当前工作区内查找资料和写文件。`,
     `- 不要主动去读取工作区以外的用户目录、其他项目或系统敏感路径；确有必要先在结论里说明并标注「需人工确认」。`,
@@ -2243,16 +2352,18 @@ function executeTask(taskId) {
   mkdirSync(ORG_RUNS_DIR, { recursive: true });
   writeOrgFile(join(ORG_RUNS_DIR, `${run.id}.json`), run);
 
-  const state = { ctx, runId: run.id, taskId, employeeId: emp.id, text: "", usage: null, costCny: 0, priceModes: new Set(), startedAt: Date.now() };
+  const state = { ctx, runId: run.id, taskId, employeeId: emp.id, sessionFile: session.file, text: "", usage: null, costCny: 0, priceModes: new Set(), startedAt: Date.now() };
   runningTasks.set(taskId, state);
-  // 执行超时保护：默认 8 分钟强制中止，防止任务无限运行
-  const TASK_TIMEOUT_MS = 8 * 60 * 1000;
+  // 执行超时保护：可在「自主工作」页或环境变量配置，默认 8 分钟强制中止，防止任务无限运行
+  const taskTimeoutMin = readTaskSettings().timeoutMinutes;
+  const TASK_TIMEOUT_MS = taskTimeoutMin * 60 * 1000;
   state.timeoutTimer = setTimeout(() => {
     if (runningTasks.has(taskId) && !state.finalized) {
       try { ctx.rpcSend({ type: "abort" }); } catch {}
-      state.text += "\n\n[系统提示：执行超时，已自动中止]";
+      state.text += `\n\n[系统提示：执行超时（${taskTimeoutMin} 分钟），已自动中止]`;
+      state.timedOut = true;
       finalizeTaskRun(taskId, true);
-      orgEmit("task_failed", { taskId, note: `任务「${task.title}」执行超时（超过 8 分钟），已自动中止` });
+      orgEmit("task_failed", { taskId, note: `任务「${task.title}」执行超时（超过 ${taskTimeoutMin} 分钟），已自动中止` });
     }
   }, TASK_TIMEOUT_MS);
   state.timeoutTimer.unref?.();
@@ -2268,15 +2379,26 @@ function executeTask(taskId) {
     }
   };
   const onRunEnd = (payload) => {
+    // 超时后会话迟到完成：abort 没让 Pi 真正停下，它继续把活干完了。
+    // 有实质产出且非中止 → 纠正任务卡，避免「工单已完成、任务卡却卡在中止」。
+    if (state.finalized && state.timedOut && !payload.aborted) {
+      recoverTimedOutTask(state);
+      return;
+    }
     // 该会话可能有多轮，这里以最后一次 agent_settled 为准
     finalizeTaskRun(taskId, !!payload.aborted);
   };
   ctx.taskHooks ??= new Map();
   ctx.taskHooks.set(session.file, { onMessageEnd, onRunEnd });
-  // 把执行进度实时广播到组织事件流
+  // 把执行进度实时广播到组织事件流。
+  // 群聊来源任务额外带 groupId/chatId/assignee，前端据此把「正在回应 + 流式文本」
+  // 实时显示到对应群聊会话，不必等任务跑完才看到结果。
+  const groupStreamMeta = (task.source === "group_chat" || task.source === "sop") && task.groupId
+    ? { groupId: task.groupId, chatId: task.chatId || MAIN_CHAT_ID, assignee: task.assignee, replyTo: task.chatSourceMsgId || "" }
+    : {};
   ctx.taskSSE = (event, payload) => {
-    if (event === "tool") orgEmit("task_tool", { taskId, ...payload });
-    if (event === "delta") orgEmit("task_delta", { taskId, text: payload.text });
+    if (event === "tool") orgEmit("task_tool", { taskId, ...payload, ...groupStreamMeta });
+    if (event === "delta") orgEmit("task_delta", { taskId, text: payload.text, final: !!payload.final, ...groupStreamMeta });
   };
 
   // 任务状态 -> doing，并广播
@@ -2287,6 +2409,8 @@ function executeTask(taskId) {
     saveOrgTasks(listOrgTasks().map((t) => (t.id === cur.id ? cur : t)));
   }
   orgEmit("task_status", { taskId, status: "doing", note: `${emp.name} 开始执行「${task.title}」` });
+  // 群聊任务：立即广播「开始回应」，前端据此在群里插一条带动画的占位气泡
+  if (groupStreamMeta.groupId) orgEmit("task_stream_start", { taskId, ...groupStreamMeta });
 
   // 发送任务 prompt（如会话刚创建带 firstMessage 则不重复发）
   // 群聊唤醒走专属 prompt：注入群上下文摘要，只以本人身份回应
@@ -2331,15 +2455,16 @@ function finalizeTaskRun(taskId, aborted) {
   if (state.timeoutTimer) clearTimeout(state.timeoutTimer);
   runningTasks.delete(taskId);
   const ctx = state.ctx;
-  // 找到该 task 对应的 hook key（session.file）并清理
-  if (ctx.taskHooks) {
+  // 超时中止时保留 onRunEnd：abort 只是「请求中止」，Pi 子进程可能没立刻停、稍后仍正常完成，
+  // 这时要靠迟到的 agent_settled 把任务卡从 timeout 纠正回 review（见 recoverTimedOutTask）。
+  // 非超时场景照常清理 hook，避免重复收尾。
+  if (!state.timedOut && ctx.taskHooks) {
     for (const [key, h] of [...ctx.taskHooks.entries()]) {
       if (h.onMessageEnd === undefined) continue;
-      // 通过 taskId 无法直接反查，统一在匹配 run 的 sessionFile 时清理
       ctx.taskHooks.delete(key);
     }
   }
-  ctx.taskSSE = null;
+  if (!state.timedOut) ctx.taskSSE = null;
 
   const runPath = join(ORG_RUNS_DIR, `${state.runId}.json`);
   const run = readJsonSafe(runPath, null);
@@ -2364,7 +2489,7 @@ function finalizeTaskRun(taskId, aborted) {
   // 模型从头到尾没产出任何内容、且最后是报错（例如上游 WAF 403），按失败处理而不是「执行完成」，
   // 这样任务不会停在 review 假装成功，可在任务看板重开重试。
   if (!aborted && state.lastError && !state.text.trim()) {
-    transitionTask(task, "blocked", "模型调用失败");
+    transitionTask(task, "failed", "模型调用失败");
     task.lastResult = state.lastError;
     tasks[idx] = task;
     saveOrgTasks(tasks);
@@ -2374,28 +2499,41 @@ function finalizeTaskRun(taskId, aborted) {
     return;
   }
   if (aborted) {
-    transitionTask(task, "blocked", "执行被中止");
+    const endStatus = state.timedOut ? "timeout" : "aborted";
+    transitionTask(task, endStatus, state.timedOut ? "执行超时，已自动中止" : "执行被中止");
     task.lastResult = state.text.slice(0, 20000);
     tasks[idx] = task;
     saveOrgTasks(tasks);
-    orgEmit("task_failed", { taskId, note: `「${task.title}」执行被中止` });
+    if (run) { run.status = endStatus; writeOrgFile(runPath, run); }
+    orgEmit("task_failed", { taskId, status: endStatus, note: `「${task.title}」${state.timedOut ? "执行超时，已自动中止" : "执行被中止"}` });
     // SOP 中止也要流转：把阶段标记失败、流程转 blocked，避免群永久占用 409
     if (task.sopRunId) {
-      try { onSopTaskFailed(task, "执行被中止/超时"); }
+      try { onSopTaskFailed(task, state.timedOut ? "执行超时" : "执行被中止"); }
       catch (e) { orgEmit("task_failed", { taskId, note: `SOP 中止流转失败：${e.message}` }); }
     }
     return;
   }
   task.lastResult = state.text.slice(0, 20000);
-  transitionTask(task, "review", "执行完成，等待验收");
+  // 例行自动任务（定时巡检/群聊回应/SOP）跑完即完成，无需人工验收，直接落 done；
+  // 只有人工派发的实质任务（Redmine 工单、手动派活）才进 review 等确认。
+  // 否则每 10 分钟一次的巡检会一直占着「待确认」，和真实待办混在一起。
+  const autoDone = task.source === "group_chat" || task.source === "sop"
+    || (task.source === "trigger" && (task.tags || []).includes("autonomous"));
+  const endStatus = autoDone ? "done" : "review";
+  transitionTask(task, endStatus, autoDone ? "例行任务执行完成" : "执行完成，等待验收");
   tasks[idx] = task;
   saveOrgTasks(tasks);
-  orgEmit("task_done", { taskId, note: `${task.assignee} 完成「${task.title}」，待验收`, result: task.lastResult.slice(0, 500) });
+  orgEmit("task_done", {
+    taskId, status: endStatus, autoDone, needReview: !autoDone,
+    note: autoDone ? `${task.assignee} 完成「${task.title}」` : `${task.assignee} 完成「${task.title}」，待验收`,
+    result: task.lastResult.slice(0, 500),
+  });
   appendOrgMessage({ id: genId("msg"), channel: `task:${taskId}`, from: task.assignee, to: task.reporter || "human", type: "status_report", body: task.lastResult.slice(0, 4000), ref: taskId, createdAt: now() });
   // 群聊来源：把执行结果汇总成一条群消息回写，并实时广播到群频道
   if ((task.source === "group_chat" || task.source === "sop") && task.groupId) {
     const reply = {
-      id: genId("msg"), channel: `group:${task.groupId}`, from: task.assignee,
+      id: genId("msg"), channel: groupChatChannel(task.groupId, task.chatId), from: task.assignee,
+      chatId: task.chatId || MAIN_CHAT_ID,
       to: "human", type: "group_reply", body: task.lastResult.slice(0, 8000),
       ref: taskId, replyTo: task.chatSourceMsgId || "", createdAt: now(),
       usage: state.usage || null, fx: fxPublic(),
@@ -2416,6 +2554,51 @@ function finalizeTaskRun(taskId, aborted) {
     try { onSopTaskDone(task); }
     catch (e) { orgEmit("task_failed", { taskId, note: `SOP 流转失败：${e.message}` }); }
   }
+}
+
+/**
+ * 超时后会话迟到完成的纠正：abort 只是请求中止，Pi 子进程可能继续把任务做完。
+ * 若超时后收到正常的 agent_settled（非中止）且有实质产出，把任务卡从 timeout 纠正回 review，
+ * 同步 run/usage/结果并广播，避免「Redmine 工单已完成、任务卡却停在中止」。
+ */
+function recoverTimedOutTask(state) {
+  const taskId = state.taskId;
+  const ctx = state.ctx;
+  // 只纠正一次
+  if (state.recovered) return;
+  state.recovered = true;
+  // 去掉超时那句系统提示后仍要有实质内容，才认为是真完成
+  const realText = String(state.text || "").replace(/\n*\[系统提示：执行超时[^\]]*\]/g, "").trim();
+  if (!realText) return;
+  const tasks = listOrgTasks();
+  const idx = tasks.findIndex((t) => t.id === taskId);
+  if (idx < 0) return;
+  const task = tasks[idx];
+  if (task.status !== "timeout") return; // 只纠正超时态，手动中止不碰
+  transitionTask(task, "review", "会话在超时后仍正常完成，已自动纠正为待验收");
+  task.lastResult = realText.slice(0, 20000);
+  tasks[idx] = task;
+  saveOrgTasks(tasks);
+
+  const runPath = join(ORG_RUNS_DIR, `${state.runId}.json`);
+  const run = readJsonSafe(runPath, null);
+  if (run) {
+    run.status = "done";
+    run.result = realText.slice(0, 20000);
+    run.finishedAt = now();
+    if (state.usage) run.usage = state.usage;
+    if (state.costCny) {
+      run.costCny = state.costCny;
+      run.priceModes = [...state.priceModes];
+      run.priceLabel = state.priceModes.size === 1 ? priceModeLabel([...state.priceModes][0]) : "混合计价";
+    }
+    writeOrgFile(runPath, run);
+  }
+  ctx.taskSSE = null;
+  if (ctx.taskHooks) ctx.taskHooks.delete(state.sessionFile);
+  orgEmit("task_done", { taskId, note: `「${task.title}」超时后仍完成，已纠正为待验收`, result: realText.slice(0, 500) });
+  appendOrgMessage({ id: genId("msg"), channel: `task:${taskId}`, from: task.assignee, to: task.reporter || "human", type: "status_report", body: realText.slice(0, 4000), ref: taskId, createdAt: now() });
+  if (task.sopRunId) { try { onSopTaskDone(task); } catch (e) { orgEmit("task_failed", { taskId, note: `SOP 纠正流转失败：${e.message}` }); } }
 }
 
 /** 群聊 @ 唤醒：解析文本里的 @姓名，返回匹配的员工（仅限群成员） */
@@ -2522,12 +2705,12 @@ function buildSopStepPrompt(group, employee, task, run, step, recentMessages) {
   ].filter((s) => s !== undefined).join("\n").trim() + "\n";
 }
 
-/** 往群频道写一条 SOP 系统事件消息，并实时广播 */
-function sopSystemMessage(groupId, body, meta = {}) {
+/** 往群聊会话频道写一条 SOP 系统事件消息，并实时广播 */
+function sopSystemMessage(groupId, body, meta = {}, chatId = MAIN_CHAT_ID) {
   const msg = {
-    id: genId("msg"), channel: `group:${groupId}`, from: "system", to: "",
+    id: genId("msg"), channel: groupChatChannel(groupId, chatId), from: "system", to: "",
     type: "sop_event", body: String(body).slice(0, 6000), ref: meta.sopRunId || "",
-    createdAt: now(), ...meta,
+    createdAt: now(), ...meta, chatId,
   };
   appendOrgMessage(msg);
   orgBroadcast("group_message", msg);
@@ -2535,10 +2718,11 @@ function sopSystemMessage(groupId, body, meta = {}) {
 }
 function sopBroadcast(run) {
   if (!run) return;
+  const chatId = run.chatId || MAIN_CHAT_ID;
   // 推送全部活跃流程，前端可在多条并行时切换查看；run 为本次变更的那条
   orgBroadcast("sop_update", {
-    groupId: run.groupId, run,
-    runs: getActiveSopRuns(run.groupId),
+    groupId: run.groupId, chatId, run,
+    runs: getActiveSopRuns(run.groupId, chatId),
   });
 }
 function persistSopRun(run) {
@@ -2558,14 +2742,16 @@ function buildSopSummary(run) {
 
 /** 启动一条群 SOP：创建实例并把第一步派活给匹配成员 */
 function startSopRun(group, templateId, goal, opts = {}) {
-  const active = getActiveSopRuns(group.id);
+  const chatId = String(opts.chatId || MAIN_CHAT_ID);
+  const channel = groupChatChannel(group.id, chatId);
+  const active = getActiveSopRuns(group.id, chatId);
   if (active.length >= MAX_ACTIVE_SOP_RUNS)
-    throw Object.assign(new Error(`本群已有 ${active.length} 条进行中的 SOP（上限 ${MAX_ACTIVE_SOP_RUNS}），请先终止不再需要的流程`), { status: 409 });
+    throw Object.assign(new Error(`本群聊已有 ${active.length} 条进行中的 SOP（上限 ${MAX_ACTIVE_SOP_RUNS}），请先终止不再需要的流程`), { status: 409 });
   const template = listOrgSops().find((s) => s.id === templateId);
   if (!template) throw Object.assign(new Error("SOP 模板不存在"), { status: 404 });
   if (!Array.isArray(template.steps) || !template.steps.length) throw Object.assign(new Error("SOP 模板没有阶段定义"), { status: 400 });
-  // 目标可留空：优先用传入值，其次自动取群里最近一条真人发言，最后用模板名兜底
-  const latestHuman = listOrgMessages(`group:${group.id}`, 50)
+  // 目标可留空：优先用传入值，其次自动取本群聊会话最近一条真人发言，最后用模板名兜底
+  const latestHuman = listOrgMessages(channel, 50)
     .filter((m) => m.from === "human" && !/^\/sop\b/i.test(String(m.body || "").trim()))
     .slice(-1)[0];
   const fallbackGoal = String(goal || "").trim()
@@ -2573,7 +2759,7 @@ function startSopRun(group, templateId, goal, opts = {}) {
     || `按「${template.name || templateId}」流程推进群内协作`;
   const mismatches = [];
   const run = {
-    id: genId("soprun"), groupId: group.id, templateId: template.id,
+    id: genId("soprun"), groupId: group.id, chatId, templateId: template.id,
     templateName: template.name || templateId, goal: fallbackGoal,
     goalAuto: !String(goal || "").trim(), // 标记目标是否自动推断（前端提示用）
     status: "running", currentStep: 0,
@@ -2595,11 +2781,11 @@ function startSopRun(group, templateId, goal, opts = {}) {
   persistSopRun(run);
   sopSystemMessage(group.id,
     `已启动 SOP「${run.templateName}」：${run.goal}${run.goalAuto ? "（目标自动取自群内最近发言，可忽略）" : ""}\n共 ${run.steps.length} 个阶段：${run.steps.map((s) => s.name).join(" → ")}。`,
-    { sopEvent: "start", sopRunId: run.id });
+    { sopEvent: "start", sopRunId: run.id }, chatId);
   if (mismatches.length) {
     sopSystemMessage(group.id,
       `⚠ 岗位匹配提醒：${mismatches.join("；")}。\nSOP 仍能流转，但建议先在组织里配置对应岗位的员工，或指定群成员后重新发起。`,
-      { sopEvent: "warn", sopRunId: run.id });
+      { sopEvent: "warn", sopRunId: run.id }, chatId);
   }
   sopBroadcast(run);
   spawnSopStep(run, 0, opts);
@@ -2612,6 +2798,8 @@ function spawnSopStep(run, index, opts = {}) {
   if (!step) return null;
   const group = listOrgGroups().find((g) => g.id === run.groupId);
   if (!group) return null;
+  const chatId = run.chatId || MAIN_CHAT_ID;
+  const channel = groupChatChannel(run.groupId, chatId);
   const emp = getOrgEmployee(step.assignee).data;
   if (!emp || emp.status === "archived") {
     step.status = "blocked";
@@ -2622,7 +2810,7 @@ function spawnSopStep(run, index, opts = {}) {
     run.updatedAt = now();
     persistSopRun(run);
     sopBroadcast(run);
-    sopSystemMessage(group.id, `⚠ 阶段「${step.name}」缺少可用负责人，流程已暂停（不会卡死群）。请添加匹配岗位成员或调整负责人后重试。`, { sopEvent: "blocked", sopRunId: run.id, sopStepId: step.id });
+    sopSystemMessage(group.id, `⚠ 阶段「${step.name}」缺少可用负责人，流程已暂停（不会卡死群）。请添加匹配岗位成员或调整负责人后重试。`, { sopEvent: "blocked", sopRunId: run.id, sopStepId: step.id }, chatId);
     return null;
   }
   const prevText = run.steps.slice(0, index)
@@ -2636,14 +2824,14 @@ function spawnSopStep(run, index, opts = {}) {
     title: `SOP · ${step.name} · ${(run.goal || run.templateName).slice(0, 36)}`,
     description: instruction,
     acceptance: step.acceptance || "",
-    assignee: emp.id, groupId: group.id, source: "sop", priority: "medium",
+    assignee: emp.id, groupId: group.id, chatId, source: "sop", priority: "medium",
     tags: [`sop:${run.id}`, `sopstep:${step.id}`],
   }, {});
   task.sopRunId = run.id;
   task.sopStepId = step.id;
   task.sopStage = step.name;
   task.chatSourceMsgId = opts.sourceMsgId || "";
-  task.chatContext = listOrgMessages(`group:${group.id}`, 20).slice(-10).map((m) => ({ from: m.from, body: m.body }));
+  task.chatContext = listOrgMessages(channel, 20).slice(-10).map((m) => ({ from: m.from, body: m.body }));
   tasks.push(task);
   saveOrgTasks(tasks);
 
@@ -2659,14 +2847,14 @@ function spawnSopStep(run, index, opts = {}) {
   orgEmit("task_created", { taskId: task.id, note: `SOP「${run.templateName}」进入「${step.name}」，派给 ${emp.name}` });
   sopSystemMessage(group.id,
     `▶ 阶段 ${index + 1}/${run.steps.length}「${step.name}」开始，负责人：${emp.name}。\n指令：${instruction.slice(0, 900)}`,
-    { sopEvent: "step_start", sopRunId: run.id, sopStepId: step.id });
+    { sopEvent: "step_start", sopRunId: run.id, sopStepId: step.id }, chatId);
   sopBroadcast(run);
   try { executeTask(task.id); }
   catch (e) {
     step.status = "blocked";
     persistSopRun(run); sopBroadcast(run);
     orgEmit("task_failed", { taskId: task.id, note: `SOP 阶段「${step.name}」唤醒失败：${e.message}` });
-    sopSystemMessage(group.id, `⚠ 阶段「${step.name}」唤醒失败：${e.message}`, { sopEvent: "blocked", sopRunId: run.id, sopStepId: step.id });
+    sopSystemMessage(group.id, `⚠ 阶段「${step.name}」唤醒失败：${e.message}`, { sopEvent: "blocked", sopRunId: run.id, sopStepId: step.id }, chatId);
   }
   return task;
 }
@@ -2683,7 +2871,7 @@ function onSopTaskDone(task) {
   step.finishedAt = now();
   run.updatedAt = now();
   persistSopRun(run);
-  sopSystemMessage(run.groupId, `✓ 阶段「${step.name}」完成（${empName}），正在流转到下一阶段。`, { sopEvent: "step_done", sopRunId: run.id, sopStepId: step.id });
+  sopSystemMessage(run.groupId, `✓ 阶段「${step.name}」完成（${empName}），正在流转到下一阶段。`, { sopEvent: "step_done", sopRunId: run.id, sopStepId: step.id }, run.chatId);
 
   const next = run.steps.findIndex((s) => s.status === "pending");
   if (next >= 0) {
@@ -2699,14 +2887,14 @@ function onSopTaskDone(task) {
       run.status = "blocked";
       run.updatedAt = now();
       persistSopRun(run);
-      sopSystemMessage(run.groupId, `⚠ SOP「${run.templateName}」已在「${stuck.name}」暂停：${stuck.result || "阶段未完成"}。可在流程面板点「重试」或「终止」。`, { sopEvent: "blocked", sopRunId: run.id, sopStepId: stuck.id });
+      sopSystemMessage(run.groupId, `⚠ SOP「${run.templateName}」已在「${stuck.name}」暂停：${stuck.result || "阶段未完成"}。可在流程面板点「重试」或「终止」。`, { sopEvent: "blocked", sopRunId: run.id, sopStepId: stuck.id }, run.chatId);
     } else {
       run.status = "done";
       run.finishedAt = now();
       run.summary = buildSopSummary(run);
       run.updatedAt = now();
       persistSopRun(run);
-      sopSystemMessage(run.groupId, `✅ SOP「${run.templateName}」已全部完成。\n\n${run.summary}`, { sopEvent: "done", sopRunId: run.id });
+      sopSystemMessage(run.groupId, `✅ SOP「${run.templateName}」已全部完成。\n\n${run.summary}`, { sopEvent: "done", sopRunId: run.id }, run.chatId);
     }
     sopBroadcast(run);
   }
@@ -2725,7 +2913,7 @@ function onSopTaskFailed(task, reason = "执行失败") {
   run.currentStep = run.steps.indexOf(step);
   run.updatedAt = now();
   persistSopRun(run);
-  sopSystemMessage(run.groupId, `⚠ 阶段「${step.name}」${reason}，流程已暂停（可重试，不会卡死群）。`, { sopEvent: "blocked", sopRunId: run.id, sopStepId: step.id });
+  sopSystemMessage(run.groupId, `⚠ 阶段「${step.name}」${reason}，流程已暂停（可重试，不会卡死群）。`, { sopEvent: "blocked", sopRunId: run.id, sopStepId: step.id }, run.chatId);
   sopBroadcast(run);
 }
 
@@ -2752,7 +2940,7 @@ function reconcileSopRunsOnBoot() {
     }
     changed = true;
     try {
-      sopSystemMessage(run.groupId, `⚠ 服务重启后检测到 SOP「${run.templateName}」中断，已置为可重试状态，不会卡死群聊。`, { sopEvent: "blocked", sopRunId: run.id, sopStepId: step?.id || "" });
+      sopSystemMessage(run.groupId, `⚠ 服务重启后检测到 SOP「${run.templateName}」中断，已置为可重试状态，不会卡死群聊。`, { sopEvent: "blocked", sopRunId: run.id, sopStepId: step?.id || "" }, run.chatId);
     } catch {}
   }
   if (changed) saveSopRuns(runs);
@@ -2760,9 +2948,10 @@ function reconcileSopRunsOnBoot() {
 
 /** 手动控制 SOP：next / skip / retry / stop */
 function controlSopRun(groupId, action, opts = {}) {
+  const chatId = opts.chatId ? String(opts.chatId) : null;
   const run = opts.runId
-    ? listSopRuns().find((r) => r.id === opts.runId && r.groupId === groupId && ["running", "blocked"].includes(r.status))
-    : getActiveSopRun(groupId);
+    ? listSopRuns().find((r) => r.id === opts.runId && r.groupId === groupId && (chatId === null || (r.chatId || MAIN_CHAT_ID) === chatId) && ["running", "blocked"].includes(r.status))
+    : getActiveSopRun(groupId, chatId);
   if (!run) throw Object.assign(new Error(opts.runId ? "指定的 SOP 流程不存在或已结束" : "本群没有进行中的 SOP"), { status: 404 });
   const step = run.steps[run.currentStep];
   if (action === "next" || action === "skip") {
@@ -2776,7 +2965,7 @@ function controlSopRun(groupId, action, opts = {}) {
       run.status = "running";
       run.updatedAt = now();
       persistSopRun(run);
-      sopSystemMessage(run.groupId, `${action === "skip" ? "⏭ 已跳过" : "✔ 已确认"}阶段「${step.name}」，流转到下一阶段。`, { sopEvent: "step_done", sopRunId: run.id, sopStepId: step.id });
+      sopSystemMessage(run.groupId, `${action === "skip" ? "⏭ 已跳过" : "✔ 已确认"}阶段「${step.name}」，流转到下一阶段。`, { sopEvent: "step_done", sopRunId: run.id, sopStepId: step.id }, run.chatId);
       spawnSopStep(run, next);
     } else {
       run.status = "done";
@@ -2784,7 +2973,7 @@ function controlSopRun(groupId, action, opts = {}) {
       run.summary = buildSopSummary(run);
       run.updatedAt = now();
       persistSopRun(run);
-      sopSystemMessage(run.groupId, `✅ SOP「${run.templateName}」已全部完成。\n\n${run.summary}`, { sopEvent: "done", sopRunId: run.id });
+      sopSystemMessage(run.groupId, `✅ SOP「${run.templateName}」已全部完成。\n\n${run.summary}`, { sopEvent: "done", sopRunId: run.id }, run.chatId);
     }
   } else if (action === "retry") {
     if (!step) throw Object.assign(new Error("没有可重试的阶段"), { status: 400 });
@@ -2792,7 +2981,7 @@ function controlSopRun(groupId, action, opts = {}) {
     run.status = "running";
     run.updatedAt = now();
     persistSopRun(run);
-    sopSystemMessage(run.groupId, `↻ 阶段「${step.name}」重新执行。`, { sopEvent: "retry", sopRunId: run.id, sopStepId: step.id });
+    sopSystemMessage(run.groupId, `↻ 阶段「${step.name}」重新执行。`, { sopEvent: "retry", sopRunId: run.id, sopStepId: step.id }, run.chatId);
     spawnSopStep(run, run.currentStep);
   } else if (action === "stop") {
     run.status = "stopped";
@@ -2800,7 +2989,7 @@ function controlSopRun(groupId, action, opts = {}) {
     run.summary = buildSopSummary(run);
     run.updatedAt = now();
     persistSopRun(run);
-    sopSystemMessage(run.groupId, `⏹ SOP「${run.templateName}」已人工终止。`, { sopEvent: "stop", sopRunId: run.id });
+    sopSystemMessage(run.groupId, `⏹ SOP「${run.templateName}」已人工终止。`, { sopEvent: "stop", sopRunId: run.id }, run.chatId);
   } else {
     throw Object.assign(new Error("不支持的 SOP 操作"), { status: 400 });
   }
@@ -3664,6 +3853,21 @@ async function handleApi(req, res, url) {
     });
   }
 
+  // 任务执行超时配置（读取）
+  if (path === "/api/task-settings" && method === "GET") {
+    return send(res, 200, readTaskSettings());
+  }
+  // 任务执行超时配置（保存，需解锁；写文件，环境变量优先级更高会覆盖此值）
+  if (path === "/api/task-settings" && method === "PUT") {
+    const body = await readBody(req);
+    requireUnlock(body);
+    const min = Number(body.timeoutMinutes);
+    if (!Number.isFinite(min) || min < 1 || min > 1440)
+      throw Object.assign(new Error("超时时间需在 1-1440 分钟之间"), { status: 400 });
+    writeJson(TASK_SETTINGS_FILE, { timeoutMinutes: min });
+    return send(res, 200, { ok: true, ...readTaskSettings() });
+  }
+
   // 保存清理策略（配置写操作，需解锁）
   if (path === "/api/session/retention" && method === "PUT") {
     const body = await readBody(req);
@@ -4317,6 +4521,12 @@ async function handleApi(req, res, url) {
   // 群组 CRUD
   if (path === "/api/org/groups" && method === "GET")
     return send(res, 200, listOrgGroups());
+  // 所有群的群聊会话（一次拉全，前端会话中心一次渲染）；顺带为老群补建 main 会话
+  if (path === "/api/org/group-chats" && method === "GET") {
+    const out = [];
+    for (const g of listOrgGroups()) out.push(...groupChatsFor(g.id));
+    return send(res, 200, out);
+  }
   if (path === "/api/org/groups" && method === "POST") {
     const body = await readBody(req);
     requireUnlock(body);
@@ -4350,13 +4560,57 @@ async function handleApi(req, res, url) {
     return send(res, 200, { ok: true, backup, note: "群组已删除（任务不受影响）" });
   }
 
-  // 群聊消息：读取群频道历史
+  // 群聊会话列表：一群多聊；GET 返回该群所有会话，POST 新建会话
+  if (path.startsWith("/api/org/groups/") && path.endsWith("/chats") && method === "GET") {
+    const id = decodeURIComponent(path.slice("/api/org/groups/".length, -"/chats".length));
+    if (!listOrgGroups().some((g) => g.id === id)) throw Object.assign(new Error("群组不存在"), { status: 404 });
+    return send(res, 200, groupChatsFor(id));
+  }
+  if (path.startsWith("/api/org/groups/") && path.endsWith("/chats") && method === "POST") {
+    const id = decodeURIComponent(path.slice("/api/org/groups/".length, -"/chats".length));
+    const body = await readBody(req);
+    requireUnlock(body);
+    if (!listOrgGroups().some((g) => g.id === id)) throw Object.assign(new Error("群组不存在"), { status: 404 });
+    const name = String(body.name || "").replace(/[\r\n]+/g, " ").trim().slice(0, 60) || "新群聊";
+    const all = listGroupChats();
+    const chatId = genId("chat");
+    const chat = { id: chatId, groupId: id, name, channel: groupChatChannel(id, chatId), createdAt: now(), createdBy: "human" };
+    all.push(chat);
+    const backup = saveGroupChats(all);
+    return send(res, 200, { ok: true, chat, backup, note: "群聊会话已创建" });
+  }
+  // 群聊会话管理：重命名 / 删除（删除为硬删除，连带该会话消息与流程）
+  if (path.startsWith("/api/org/groups/") && path.endsWith("/chats/rename") && method === "POST") {
+    const id = decodeURIComponent(path.slice("/api/org/groups/".length, -"/chats/rename".length));
+    const body = await readBody(req);
+    requireUnlock(body);
+    const chatId = String(body.chatId || MAIN_CHAT_ID);
+    const name = String(body.name || "").replace(/[\r\n]+/g, " ").trim().slice(0, 60);
+    if (!name) throw Object.assign(new Error("名称不能为空"), { status: 400 });
+    const all = listGroupChats();
+    const chat = all.find((c) => c.groupId === id && c.id === chatId);
+    if (!chat) throw Object.assign(new Error("群聊会话不存在"), { status: 404 });
+    chat.name = name;
+    const backup = saveGroupChats(all);
+    return send(res, 200, { ok: true, chat, backup, note: "会话已重命名" });
+  }
+  if (path.startsWith("/api/org/groups/") && path.endsWith("/chats/remove") && method === "POST") {
+    const id = decodeURIComponent(path.slice("/api/org/groups/".length, -"/chats/remove".length));
+    const body = await readBody(req);
+    requireUnlock(body);
+    const chatId = String(body.chatId || "");
+    const result = deleteGroupChatCascade(id, chatId);
+    return send(res, 200, { ok: true, ...result, note: "群聊会话已删除" });
+  }
+
+  // 群聊消息：读取指定会话频道历史（chatId 缺省为 main，兼容旧调用）
   if (path.startsWith("/api/org/groups/") && path.endsWith("/messages") && method === "GET") {
     const id = decodeURIComponent(path.slice("/api/org/groups/".length, -"/messages".length));
     const group = listOrgGroups().find((g) => g.id === id);
     if (!group) throw Object.assign(new Error("群组不存在"), { status: 404 });
     const limit = Number(url.searchParams.get("limit") || 200);
-    return send(res, 200, listOrgMessages(`group:${id}`, limit));
+    const chatId = String(url.searchParams.get("chatId") || MAIN_CHAT_ID);
+    return send(res, 200, listOrgMessages(groupChatChannel(id, chatId), limit));
   }
   // 群聊消息：发送；@ 成员则唤醒执行，结果汇总回写群频道
   if (path.startsWith("/api/org/groups/") && path.endsWith("/messages") && method === "POST") {
@@ -4367,6 +4621,8 @@ async function handleApi(req, res, url) {
     if (!group) throw Object.assign(new Error("群组不存在"), { status: 404 });
     const text = String(body.body || "").trim();
     if (!text) throw Object.assign(new Error("消息不能为空"), { status: 400 });
+    const chatId = String(body.chatId || MAIN_CHAT_ID);
+    const channel = groupChatChannel(id, chatId);
     // SOP 命令（支持多流程并行）：
     //   /sop                       列出本群进行中的流程
     //   /sop start <模板名> <目标>  启动新流程（模板名可含空格）
@@ -4375,7 +4631,7 @@ async function handleApi(req, res, url) {
     if (sopCmd) {
       const rest = String(sopCmd[1] || "").trim();
       const head = rest.split(/\s+/)[0].toLowerCase();
-      const active = getActiveSopRuns(id);
+      const active = getActiveSopRuns(id, chatId);
       let sopRun = null, sub = head;
       // 先解析参数（失败时不写消息），解析通过后再记录命令消息
       let goalText = "", targetRunId = "";
@@ -4408,26 +4664,26 @@ async function handleApi(req, res, url) {
         throw Object.assign(new Error("用法：/sop｜/sop start <模板名> <目标>｜/sop next|skip|retry|stop [序号]"), { status: 400 });
       }
       const cmdMsg = {
-        id: genId("msg"), channel: `group:${id}`, from: "human", to: "",
+        id: genId("msg"), channel, chatId, from: "human", to: "",
         type: "group_chat", body: text.slice(0, 8000), ref: "", createdAt: now(),
       };
       appendOrgMessage(cmdMsg);
       orgBroadcast("group_message", cmdMsg);
       if (!rest || head === "list") {
         if (!active.length) throw Object.assign(new Error("本群暂无进行中的 SOP。用法：/sop start <模板名> <目标>"), { status: 400 });
-        sopSystemMessage(id, `本群 ${active.length} 条进行中的 SOP：\n` + active.map((r, i) =>
+        sopSystemMessage(id, `本群聊 ${active.length} 条进行中的 SOP：\n` + active.map((r, i) =>
           `${i + 1}. ${r.templateName} · ${r.goal || "无目标"} · ${r.status} · ${r.steps.filter((s) => s.status === "done").length}/${r.steps.length}（id: ${r.id}）`).join("\n")
-          + "\n操作：/sop <next|skip|retry|stop> <序号或 id>");
+          + "\n操作：/sop <next|skip|retry|stop> <序号或 id>", {}, chatId);
       } else if (head === "start") {
-        sopRun = startSopRun(group, sopCmd._tplId, goalText, { sourceMsgId: cmdMsg.id });
+        sopRun = startSopRun(group, sopCmd._tplId, goalText, { sourceMsgId: cmdMsg.id, chatId });
       } else {
-        sopRun = controlSopRun(id, sub, { runId: targetRunId });
+        sopRun = controlSopRun(id, sub, { runId: targetRunId, chatId });
       }
       return send(res, 200, { ok: true, message: cmdMsg, sopCommand: sub, sopRun });
     }
-    // 写用户消息到群频道
+    // 写用户消息到本会话频道
     const msg = {
-      id: genId("msg"), channel: `group:${id}`, from: "human", to: "",
+      id: genId("msg"), channel, chatId, from: "human", to: "",
       type: "group_chat", body: text.slice(0, 8000), ref: "", createdAt: now(),
     };
     appendOrgMessage(msg);
@@ -4436,13 +4692,13 @@ async function handleApi(req, res, url) {
     const targets = resolveGroupMentions(text, group);
     const spawned = [];
     if (targets.length) {
-      const recent = listOrgMessages(`group:${id}`, 20);
+      const recent = listOrgMessages(channel, 20);
       for (const emp of targets) {
         const task = normalizeTask({
           id: genId("task"),
           title: `群聊回应 · ${emp.name}`,
           description: text.slice(0, 4000),
-          assignee: emp.id, groupId: id, source: "group_chat",
+          assignee: emp.id, groupId: id, chatId, source: "group_chat",
           tags: [`group:${id}`, `chat_msg:${msg.id}`],
         }, {});
         // 把群聊上下文与本次消息存进任务，供 buildGroupChatPrompt 使用
@@ -4469,11 +4725,12 @@ async function handleApi(req, res, url) {
     const backup = saveOrgSops(body.sops);
     return send(res, 200, { ok: true, sops: listOrgSops(), backup, note: "SOP 模板已保存" });
   }
-  // 群 SOP：当前运行状态
+  // 群 SOP：当前运行状态（按会话隔离）
   if (path.startsWith("/api/org/groups/") && path.endsWith("/sop") && method === "GET") {
     const groupId = decodeURIComponent(path.slice("/api/org/groups/".length, -"/sop".length));
     if (!listOrgGroups().some((g) => g.id === groupId)) throw Object.assign(new Error("群组不存在"), { status: 404 });
-    const runs = getActiveSopRuns(groupId);
+    const chatId = String(url.searchParams.get("chatId") || MAIN_CHAT_ID);
+    const runs = getActiveSopRuns(groupId, chatId);
     return send(res, 200, { run: runs[0] || null, runs, templates: listOrgSops() });
   }
   // 群 SOP：启动 / 手动推进 / 跳过 / 重试 / 终止
@@ -4483,19 +4740,21 @@ async function handleApi(req, res, url) {
     requireUnlock(body);
     const group = listOrgGroups().find((g) => g.id === groupId);
     if (!group) throw Object.assign(new Error("群组不存在"), { status: 404 });
+    const chatId = String(body.chatId || MAIN_CHAT_ID);
     const action = String(body.action || "start").toLowerCase();
     let run;
     if (action === "start") {
-      run = startSopRun(group, String(body.templateId || ""), String(body.goal || ""), { sourceMsgId: body.sourceMsgId || "" });
+      run = startSopRun(group, String(body.templateId || ""), String(body.goal || ""), { sourceMsgId: body.sourceMsgId || "", chatId });
     } else {
-      run = controlSopRun(groupId, action, { runId: String(body.runId || "") });
+      run = controlSopRun(groupId, action, { runId: String(body.runId || ""), chatId });
     }
-    return send(res, 200, { ok: true, run, runs: getActiveSopRuns(groupId), note: `SOP ${action} 已执行` });
+    return send(res, 200, { ok: true, run, runs: getActiveSopRuns(groupId, chatId), note: `SOP ${action} 已执行` });
   }
-  // 群 SOP：历史运行记录
+  // 群 SOP：历史运行记录（可按会话筛选）
   if (path.startsWith("/api/org/groups/") && path.endsWith("/sop/history") && method === "GET") {
     const groupId = decodeURIComponent(path.slice("/api/org/groups/".length, -"/sop/history".length));
-    const runs = listSopRuns().filter((r) => r.groupId === groupId)
+    const chatId = String(url.searchParams.get("chatId") || "");
+    const runs = listSopRuns().filter((r) => r.groupId === groupId && (!chatId || (r.chatId || MAIN_CHAT_ID) === chatId))
       .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
     return send(res, 200, runs.slice(0, 50));
   }
@@ -4723,6 +4982,9 @@ function serveStatic(req, res, url) {
     ".css": "text/css; charset=utf-8",
     ".svg": "image/svg+xml",
     ".ico": "image/x-icon",
+    ".png": "image/png",
+    ".webmanifest": "application/manifest+json",
+    ".json": "application/json; charset=utf-8",
   };
   send(res, 200, readFileSync(file), types[ext] || "application/octet-stream");
 }

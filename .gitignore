@@ -52,5 +52,7 @@ my-workspace/org/messages.jsonl
 my-workspace/org/employee-usage.json
 my-workspace/org/sop-runs.json
 my-workspace/org/tasks.json
+my-workspace/org/group-chats.json
+my-workspace/org/tasks.json.bak-*
 my-workspace/org/runs/
 my-workspace/org/workspaces/
