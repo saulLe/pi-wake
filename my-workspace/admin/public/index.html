@@ -12,6 +12,9 @@
 </head>
 <body>
 
+<!-- 自定义背景层：底层背景色 + 顶层背景图（透明度可调），默认空=沿用主题渐变 -->
+<div class="app-backdrop" id="appBackdrop" aria-hidden="true"><div class="app-backdrop-image" id="appBackdropImage"></div></div>
+
 <!-- ===== 统一图标库（Lucide 风格线性图标） ===== -->
 <svg class="icon-sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
   <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
@@ -23,6 +26,7 @@
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-save" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="i-git-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9a6 6 0 0 1-6 6H6"/></symbol>
   <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
   <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
   <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></symbol>
@@ -50,6 +54,7 @@
   <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9 2 2-2 2 2 2-3 3-2-2-2 2"/></symbol>
   <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></symbol>
   <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></symbol>
+  <symbol id="i-droplet" viewBox="0 0 24 24"><path d="M12 2.7 6.3 9a8 8 0 1 0 11.4 0z"/></symbol>
   <symbol id="i-box" viewBox="0 0 24 24"><path d="m12 2 9 5-9 5-9-5 9-5zM3 7v10l9 5 9-5V7M12 12v10"/></symbol>
   <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></symbol>
   <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
@@ -147,10 +152,44 @@
         </div>
         <div class="palette-wrap">
           <button id="paletteBtn" class="icon-btn palette-btn" title="主题配色" aria-label="主题配色" aria-expanded="false"><span class="palette-swatch" id="paletteSwatch"></span></button>
-          <div id="palettePop" class="palette-pop hidden" role="dialog" aria-label="选择主题配色">
-            <div class="palette-pop-head">主题配色</div>
-            <div class="palette-pop-list" id="paletteList"></div>
-            <div class="palette-pop-tip">仅改变主色调，不影响主题明暗</div>
+          <div id="palettePop" class="palette-pop hidden" role="dialog" aria-label="外观设置">
+            <div class="palette-pop-head">
+              <span>外观设置</span>
+              <div class="appearance-tabs">
+                <button class="appearance-tab active" data-ap-tab="color" title="主色调"><svg class="icon"><use href="#i-sliders"/></svg></button>
+                <button class="appearance-tab" data-ap-tab="backdrop" title="背景色与背景图"><svg class="icon"><use href="#i-image"/></svg></button>
+              </div>
+            </div>
+            <div class="appearance-pane" data-ap-pane="color">
+              <div class="palette-pop-list" id="paletteList"></div>
+              <div class="palette-pop-tip">仅改变主色调，不影响主题明暗</div>
+            </div>
+            <div class="appearance-pane hidden" data-ap-pane="backdrop">
+              <div class="bd-scope-tip">背景作用于整个工作区（侧栏 / 顶栏 / 面板），不逐区域设置。<span id="bdThemeHint"></span></div>
+              <div class="bd-row">
+                <label>背景色</label>
+                <div class="bd-colors" id="bdColors"></div>
+                <label class="bd-custom-color-wrap" title="自定义背景色">
+                  <input type="color" id="bdCustomColor" value="#0c0e15">
+                  <span>自定义</span>
+                </label>
+              </div>
+              <div class="bd-row">
+                <label>背景图片 <span class="bd-row-hint">点击缩略图选用</span></label>
+                <div class="bd-images" id="bdImages"></div>
+              </div>
+              <div class="bd-row bd-opacity-row">
+                <label for="bdOpacity">图片透明度 <b id="bdOpacityVal">32%</b></label>
+                <input type="range" id="bdOpacity" min="0" max="100" value="32">
+              </div>
+              <div class="bd-row bd-opacity-row">
+                <label for="bdSurface">面板透出 <b id="bdSurfaceVal">16%</b> <span class="bd-row-hint">背景透过程度</span></label>
+                <input type="range" id="bdSurface" min="0" max="60" value="16">
+              </div>
+              <div class="bd-actions">
+                <button class="bd-btn" id="bdReset">恢复默认</button>
+              </div>
+            </div>
           </div>
         </div>
         <select id="themeSelect" class="hidden" aria-hidden="true"><option value="dark">dark</option><option value="light">light</option><option value="auto">auto</option></select>
@@ -387,8 +426,28 @@
             <span class="gc-head-icon"><svg class="icon"><use href="#i-users"/></svg></span>
             <div class="gc-head-title"><h2 id="gcTitle">群聊</h2><p id="gcMeta">—</p></div>
             <div class="gc-head-members" id="gcMembers"></div>
+            <button class="icon-btn gc-model-btn" id="gcModelBtn" onclick="openChatModelModal()" title="成员模型设置（会话级）" aria-label="成员模型设置"><svg class="icon"><use href="#i-sliders"/></svg></button>
+            <button class="icon-btn gc-files-btn" id="gcFilesBtn" onclick="gcToggleFiles(event)" title="查看本群任务产出文件（只读）" aria-label="任务产出文件"><svg class="icon"><use href="#i-folder"/></svg></button>
             <label class="chat-summary-toggle gc-summary-toggle" title="开启后每条员工回应会额外调用模型生成精简结论（消耗 token）"><input type="checkbox" id="gcSummaryToggle" onchange="gcToggleSummary()"><span>精简总结</span></label>
             <button class="icon-btn" onclick="closeGroupChat()" title="关闭（Esc）" aria-label="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+          </div>
+          <div class="gc-run-bar hidden" id="gcRunBar" aria-live="polite">
+            <span class="gc-run-dot"></span>
+            <span class="gc-run-text" id="gcRunText"></span>
+            <span class="gc-run-meta" id="gcRunMeta"></span>
+            <button class="gc-run-open" id="gcRunOpen" title="查看该任务的详情与执行会话">查看任务</button>
+          </div>
+          <div class="chat-files gc-files hidden" id="gcFiles">
+            <div class="chat-files-head">
+              <span>任务产出 <em>只读</em></span>
+              <button class="icon-btn" onclick="gcCloseFiles()" title="关闭" aria-label="关闭任务产出"><svg class="icon"><use href="#i-x"/></svg></button>
+            </div>
+            <div class="gc-files-tasks" id="gcFilesTasks"></div>
+            <div class="chat-files-crumb" id="gcFilesCrumb"></div>
+            <div class="chat-files-body">
+              <div class="chat-files-tree" id="gcFilesTree"></div>
+              <div class="chat-files-view" id="gcFilesView"><div class="chat-files-empty">选择左侧文件预览</div></div>
+            </div>
           </div>
           <div class="gc-sop" id="gcSopPanel">
             <div class="gc-sop-tabs" id="gcSopTabs"></div>
@@ -409,12 +468,33 @@
           </div>
           <div class="gc-compose">
             <div class="gc-input-shell" id="gcInputShell">
-              <textarea id="gcInput" rows="2" placeholder="发消息…  @ 唤醒成员，Enter 发送" onkeydown="gcKeydown(event)" oninput="mentionOnInput(event)" onblur="mentionOnBlur()" onscroll="mentionReposition()"></textarea>
+              <textarea id="gcInput" rows="2" placeholder="发消息…  @ 唤醒成员 · # 引用会话 · Enter 发送" onkeydown="gcKeydown(event)" oninput="mentionOnInput(event)" onblur="mentionOnBlur()" onscroll="mentionReposition()"></textarea>
               <button class="gc-send" id="gcSendBtn" onclick="gcSend()" title="发送" aria-label="发送"><svg class="icon"><use href="#i-zap"/></svg></button>
             </div>
-            <div class="gc-hint"><svg class="icon"><use href="#i-info"/></svg><span id="gcHint">@ 成员唤醒执行 · 输入 /sop start 启动流程</span></div>
+            <div class="gc-hint"><svg class="icon"><use href="#i-info"/></svg><span id="gcHint">@ 成员唤醒执行 · # 引用会话 · 输入 /sop start 启动流程</span></div>
           </div>
         </div>
+        </div>
+      </div>
+
+      <!-- 群聊会话：成员模型设置（会话级覆盖） -->
+      <div id="chatModelModal" class="modal hidden mo-modal" role="dialog" aria-label="成员模型设置">
+        <div class="modal-backdrop" onclick="closeChatModelModal()"></div>
+        <div class="modal-card mo-card">
+          <div class="modal-head">
+            <span class="modal-head-icon"><svg class="icon"><use href="#i-sliders"/></svg></span>
+            <div><h2 id="cmTitle">成员模型设置</h2><p>会话 &gt; 团队 &gt; 员工 &gt; 系统默认 · 只对后续派活生效</p></div>
+            <button class="icon-btn" onclick="closeChatModelModal()" title="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+          </div>
+          <div class="modal-body">
+            <div class="mo-legend"><svg class="icon"><use href="#i-info"/></svg><span>这里的设置只作用于当前群聊会话。留空表示不覆盖，自动沿用团队或员工配置。</span></div>
+            <div id="cmOverrides" class="mo-matrix"></div>
+          </div>
+          <div class="modal-foot">
+            <span class="modal-foot-hint"><svg class="icon"><use href="#i-shield"/></svg> 正在执行的任务不会被中途换模型</span>
+            <button class="btn" onclick="closeChatModelModal()">取消</button>
+            <button class="btn primary" onclick="saveChatModelOverrides()"><svg class="icon"><use href="#i-save"/></svg>保存设置</button>
+          </div>
         </div>
       </div>
 
@@ -449,6 +529,15 @@
             <button class="btn" onclick="toggleTaskFilters()"><svg class="icon"><use href="#i-search"/></svg>筛选</button>
             <button class="btn primary" onclick="openTaskModal()"><svg class="icon"><use href="#i-plus"/></svg>新建任务</button>
           </div>
+        </div>
+        <div class="auto-task-bar">
+          <div class="atb-seg" id="taskScopeSeg">
+            <button class="atb-btn" data-scope="human" onclick="setTaskScope('human')" title="只看人派发/工单/群聊任务，隐藏定时巡检产生的任务卡">人工任务</button>
+            <button class="atb-btn" data-scope="auto" onclick="setTaskScope('auto')" title="按运行记录查看自主工作，异常优先，不再平铺成上百张同名卡片">自主工作</button>
+            <button class="atb-btn" data-scope="all" onclick="setTaskScope('all')" title="恢复原来的全量看板">全部</button>
+          </div>
+          <div class="atb-summary" id="autoTaskSummary"></div>
+          <button class="btn ghost btn-sm" onclick="setTaskScope('auto')" title="查看自主工作运行记录">运行记录</button>
         </div>
         <div class="task-terminal-bar">
           <span class="tb-label">终态任务</span>
@@ -662,36 +751,61 @@
             <div class="panel hidden" id="sessionDetailPanel">
               <div class="panel-head chat-head">
                 <div class="chat-head-left">
-                  <h2 id="sessionDetailTitle">对话</h2>
+                  <h2 id="sessionDetailTitle" title="对话">对话</h2>
                   <button class="icon-btn chat-rename-btn" id="chatRenameBtn" onclick="startChatRename()" title="修改会话名称"><svg class="icon"><use href="#i-edit"/></svg></button>
-                  <span class="chat-badge" id="chatModelBadge">连接中…</span>
+                  <span class="chat-badge hidden" id="chatModelBadge" title="当前 Pi 会话实际使用的模型"></span>
                 </div>
-                <div class="head-actions">
-                  <label class="chat-summary-toggle" title="开启后每条新回复额外调用模型生成精简结论，会消耗额外 token；样式优化始终免费">
-                    <input type="checkbox" id="chatSummaryToggle" onchange="chatToggleSummary()">
-                    <span>精简总结</span>
-                  </label>
-                  <select class="chat-model-select" id="chatModelSelect" title="切换本会话模型" onchange="chatChangeModel()"></select>
-                  <span class="chat-status" id="chatStatus"></span>
+                <div class="chat-head-right">
+                  <button class="icon-btn chat-outline-btn" id="chatOutlineBtn" onclick="chatToggleOutline(event)" title="会话大纲（点击定位消息）" aria-label="会话大纲"><svg class="icon"><use href="#i-list"/></svg></button>
+                  <button class="icon-btn chat-files-btn" id="chatFilesBtn" onclick="chatToggleFiles(event)" title="工作区文件（只读浏览）" aria-label="工作区文件"><svg class="icon"><use href="#i-folder"/></svg></button>
+                  <span class="chat-status" id="chatStatus">连接中…</span>
+                  <div class="chat-head-meta">
+                    <span class="chat-usage-badge hidden" id="chatUsageBadge" title="本轮真实用量（token 与费用），非上下文窗口占用"></span>
+                    <span class="chat-state-badge hidden" id="chatStateBadge"></span>
+                  </div>
+                </div>
+                <div class="chat-outline hidden" id="chatOutline">
+                  <div class="chat-outline-head"><span>会话大纲</span><button class="icon-btn" onclick="chatCloseOutline()" title="关闭" aria-label="关闭大纲"><svg class="icon"><use href="#i-x"/></svg></button></div>
+                  <div class="chat-outline-body" id="chatOutlineBody"></div>
+                </div>
+                <div class="chat-files hidden" id="chatFiles">
+                  <div class="chat-files-head">
+                    <span>工作区文件 <em>只读</em></span>
+                    <button class="icon-btn" onclick="chatCloseFiles()" title="关闭" aria-label="关闭文件浏览"><svg class="icon"><use href="#i-x"/></svg></button>
+                  </div>
+                  <div class="chat-files-crumb" id="chatFilesCrumb"></div>
+                  <div class="chat-files-body">
+                    <div class="chat-files-tree" id="chatFilesTree"></div>
+                    <div class="chat-files-view" id="chatFilesView"><div class="chat-files-empty">选择左侧文件预览</div></div>
+                  </div>
                 </div>
               </div>
               <div class="chat-messages" id="chatMessages">
                 <div class="chat-welcome"><svg class="icon" style="width:30px;height:30px"><use href="#i-sparkle"/></svg><p>连接中…</p></div>
               </div>
               <div class="chat-compose">
+                <div class="chat-widgets hidden" id="chatWidgets"></div>
                 <div class="chat-toolbar" id="chatToolbar"></div>
                 <div class="chat-input-row">
                   <div class="chat-input-shell" id="chatInputShell">
                     <div class="chat-attach-preview hidden" id="chatAttachPreview"></div>
                     <textarea id="chatInput" rows="2" placeholder="输入消息…  @ 提及员工，Enter 发送" onkeydown="chatInputKeydown(event)" oninput="mentionOnInput(event)" onblur="mentionOnBlur()" onscroll="mentionReposition()" onpaste="chatInputPaste(event)"></textarea>
-                    <div class="chat-input-actions">
-                      <button class="chat-send-btn" id="chatAttachBtn" onclick="document.getElementById('chatFileInput').click()" title="添加图片（可粘贴/拖入）" aria-label="添加图片"><svg class="icon"><use href="#i-image"/></svg></button>
-                      <button class="chat-send-btn" id="chatStopBtn" style="display:none" onclick="chatStop()" title="停止生成" aria-label="停止生成"><svg class="icon"><use href="#i-x"/></svg></button>
-                      <button class="chat-send-btn primary" id="chatSendBtn" onclick="chatSend()" title="发送（Enter）" aria-label="发送消息"><svg class="icon"><use href="#i-zap"/></svg></button>
+                    <div class="chat-input-toolbar">
+                      <div class="chat-input-actions">
+                        <label class="chat-summary-toggle" title="开启后每条新回复额外调用模型生成精简结论，会消耗额外 token；样式优化始终免费">
+                          <input type="checkbox" id="chatSummaryToggle" onchange="chatToggleSummary()">
+                          <span>精简总结</span>
+                        </label>
+                        <select class="chat-model-select" id="chatModelSelect" title="切换本会话模型" onchange="chatChangeModel()"></select>
+                        <button class="chat-send-btn" id="chatAttachBtn" onclick="document.getElementById('chatFileInput').click()" title="添加图片（可粘贴/拖入）" aria-label="添加图片"><svg class="icon"><use href="#i-image"/></svg></button>
+                        <button class="chat-send-btn" id="chatStopBtn" style="display:none" onclick="chatStop()" title="停止生成" aria-label="停止生成"><svg class="icon"><use href="#i-x"/></svg></button>
+                        <button class="chat-send-btn primary" id="chatSendBtn" onclick="chatSend()" title="发送（Enter）" aria-label="发送消息"><svg class="icon"><use href="#i-zap"/></svg></button>
+                      </div>
                     </div>
                     <input type="file" id="chatFileInput" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden onchange="chatFilesChosen(this.files)">
                   </div>
                 </div>
+                <div class="chat-steer-notice hidden" id="chatSteerNotice"><svg class="icon"><use href="#i-clock"/></svg><span id="chatSteerNoticeText">已插队，本轮结束后优先处理</span></div>
                 <div class="chat-hint" id="chatHint"></div>
               </div>
             </div>
@@ -789,17 +903,17 @@
         <div class="form-section-title"><span>2</span> 模型与技能</div>
         <div class="form-grid">
           <div class="form-row">
-            <label>Provider<span>可选；不指定则跟随 Pi 默认模型</span></label>
-            <select id="em-provider"><option value="">不指定（跟随 Pi 默认）</option></select>
+            <label title="员工级模型；低于团队/会话覆盖，留空跟随系统默认">Provider<span>低于团队/会话，留空跟随默认</span></label>
+            <select id="em-provider" onchange="onOrgProviderChange()"><option value="">不指定（跟随系统默认）</option></select>
           </div>
           <div class="form-row">
-            <label>模型<span>选 Provider 后自动列出</span></label>
-            <select id="em-modelSelect"><option value="">先选 Provider</option></select>
+            <label title="选 Provider 后自动列出已配置模型；选具体模型则模型 ID 自动锁定">模型<span>选具体模型则锁定 ID</span></label>
+            <select id="em-modelSelect" onchange="onOrgModelSelect()"><option value="">先选 Provider</option></select>
           </div>
         </div>
         <div class="form-row">
-          <label>模型 ID<span>可手动填写或由上方选择自动填入</span></label>
-          <input id="em-modelId" placeholder="deepseek-chat" autocomplete="off">
+          <label>模型 ID<span id="em-modelIdHint">选择具体模型后自动生成，选「手动填」才可编辑</span></label>
+          <input id="em-modelId" placeholder="选择模型后自动填入" autocomplete="off">
         </div>
         <div class="form-row">
           <label>技能<span>多个用逗号分隔，如 velocity-sql, sql-review</span></label>
@@ -1220,6 +1334,7 @@
       <div class="form-row"><label>职责说明</label><textarea id="groupDesc" rows="2" placeholder="这个团队负责什么"></textarea></div>
       <div class="form-row"><label>Leader</label><select id="groupLeader"><option value="">不指定</option></select></div>
       <div class="form-row"><label>成员（可多选）<span class="member-check-actions"><button type="button" onclick="toggleAllGroupMembers(true)">全选</button><button type="button" onclick="toggleAllGroupMembers(false)">清空</button></span></label><div id="groupMembers" class="member-check-list"></div></div>
+      <div class="form-row"><label>成员模型覆盖<span>团队级 · 低于会话、高于员工；留空跟随员工</span></label><div id="gm-modelOverrides" class="mo-matrix"></div></div>
       <div class="form-row"><label>团队专属技能<span>叠加到成员的技能，仅在群聊/SOP 场景生效</span></label><div id="gm-skills" class="chip-picker"></div></div>
       <div class="form-row"><label>团队工作流<span>团队级 SOP 模板</span></label><div id="gm-workflows" class="chip-picker"></div></div>
     </div>
@@ -1486,14 +1601,21 @@
   </div>
 </div>
 
-<!-- ===== 浮动消息中心 + 任务监控：右下角管家上方 ===== -->
-<button id="msgCenterFab" class="mc-fab" title="消息中心与任务监控（M 键唤起）" aria-label="打开消息中心" aria-expanded="false" onclick="toggleMsgCenter()">
-  <svg class="icon"><use href="#i-inbox"/></svg>
-  <span id="mcFabBadge" class="mc-fab-badge hidden"></span>
-</button>
+<!-- ===== 浮动合并入口：消息中心 + Pi 管家，整体可拖动 ===== -->
+<div id="floatDock" class="float-dock" title="拖动可移动 · 左：消息中心，右：Pi 管家">
+  <button id="msgCenterFab" class="mc-fab" title="消息中心与任务监控（M 键唤起）" aria-label="打开消息中心" aria-expanded="false" onclick="dockMsgClick()">
+    <svg class="icon"><use href="#i-inbox"/></svg>
+    <span id="mcFabBadge" class="mc-fab-badge hidden"></span>
+  </button>
+  <span class="float-dock-sep" aria-hidden="true"></span>
+  <button id="butlerFab" class="butler-fab" title="Pi 管家（B 键唤起）" aria-label="打开管家" aria-expanded="false" onclick="dockButlerClick()">
+    <svg class="icon"><use href="#i-bot"/></svg>
+    <span class="butler-fab-badge"></span>
+  </button>
+</div>
 
 <section id="msgCenterPanel" class="mc-panel hidden" role="dialog" aria-label="消息中心与任务监控">
-  <header class="mc-head">
+  <header class="mc-head" id="msgCenterHead" title="拖动可移动窗口">
     <div class="mc-head-title"><svg class="icon"><use href="#i-inbox"/></svg><b>消息中心</b></div>
     <div class="mc-head-actions">
       <button class="bf-icon-btn" onclick="mcMarkAllRead()" title="全部已读" aria-label="全部已读"><svg class="icon"><use href="#i-check"/></svg></button>
@@ -1511,12 +1633,7 @@
   </footer>
 </section>
 
-<!-- ===== 浮动管家：右下角随时召唤，不打断当前页面 ===== -->
-<button id="butlerFab" class="butler-fab" title="Pi 管家（可拖动 · B 键唤起）" aria-label="打开管家" aria-expanded="false">
-  <svg class="icon"><use href="#i-bot"/></svg>
-  <span class="butler-fab-badge"></span>
-</button>
-
+<!-- ===== 浮动管家：独立聊天窗（入口已并入上方 Dock） ===== -->
 <section id="butlerFloat" class="butler-float hidden" role="dialog" aria-label="Pi 管家对话">
   <header class="bf-head" id="butlerFloatHead" title="拖动可移动窗口">
     <div class="bf-identity">
@@ -1549,7 +1666,7 @@
   </div>
 </section>
 
-<button id="focusExitBtn" class="focus-exit-btn" data-focus-toggle onclick="toggleFocusMode()" title="退出专注模式（Alt+F / Esc）" aria-label="退出专注模式"><svg class="icon"><use href="#i-unfocus"/></svg><span>退出专注</span></button>
+<button id="focusExitBtn" class="focus-exit-btn" data-focus-toggle onclick="toggleFocusMode()" title="退出专注模式（Alt+F / Esc）" aria-label="退出专注模式"><svg class="icon"><use href="#i-unfocus"/></svg></button>
 
 <!-- ===== 通用确认弹框：替代浏览器原生 confirm ===== -->
 <div id="confirmModal" class="modal hidden" role="alertdialog" aria-modal="true">
@@ -1582,12 +1699,35 @@
 
 <!-- ===== @ 提及员工浮层：输入 @ 弹出，跟随输入框定位 ===== -->
 <div id="mentionPopup" class="mention-popup hidden" role="listbox" aria-label="选择要提及的员工"></div>
+<div id="refPopup" class="mention-popup hidden" role="listbox" aria-label="选择要引用的会话"></div>
 
 <div id="toast" class="toast"><svg class="icon toast-icon"><use href="#i-info"/></svg><span id="toastText"></span></div>
 <script src="/app.js"></script>
 <script>
 if ("serviceWorker" in navigator && ["localhost", "127.0.0.1"].includes(location.hostname)) {
-  navigator.serviceWorker.register("/sw.js").catch(function () {});
+  var hadController = !!navigator.serviceWorker.controller;
+  var swReloaded = false;
+  // 每次打开都检查 SW 更新（绕过 HTTP 缓存），PWA 独立窗口也能跟上新前端
+  navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" })
+    .then(function (reg) {
+      try { var p = reg.update(); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+      // 常驻窗口不刷新就永远不会检查更新：页面可见时每分钟查一次
+      setInterval(function () {
+        if (document.visibilityState !== "visible") return;
+        try { var q = reg.update(); if (q && q.catch) q.catch(function () {}); } catch (e) {}
+      }, 60000);
+    })
+    .catch(function () {});
+  // 新版 SW 接管后自动刷新一次；正在输入时先等焦点离开，避免丢草稿
+  navigator.serviceWorker.addEventListener("controllerchange", function () {
+    if (!hadController || swReloaded) return;
+    swReloaded = true;
+    (function reloadWhenIdle() {
+      var el = document.activeElement;
+      if (el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) { setTimeout(reloadWhenIdle, 3000); return; }
+      location.reload();
+    })();
+  });
 }
 </script>
 </body>

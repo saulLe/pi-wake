@@ -19,6 +19,7 @@ Redmine 派发桥接：把 check_redmine/app.py 扫描到的工单，转成 Pi A
 import sys
 import os
 import json
+import re
 import urllib.request
 import urllib.error
 
@@ -67,6 +68,22 @@ def api(path, method="GET", body=None):
     req = urllib.request.Request(ADMIN_BASE + path, data=data, method=method, headers=headers)
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.loads(r.read().decode("utf-8"))
+
+
+def issue_subject(detail_path, kind):
+    """取落盘详情文件里的「- 标题：」一行作为工单主题，不截断。
+
+    取不到就退回 kind（feature/hotfix 等），保证标题里始终有 #单号 + 一段人话。
+    """
+    try:
+        with open(detail_path, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"^- 标题[:：]\s*(.+?)\s*$", line)
+                if m:
+                    return m.group(1)
+    except OSError:
+        pass
+    return kind
 
 
 def main():
@@ -137,7 +154,8 @@ def main():
         "%s"
     ) % (issue_id, kind, detail_path, auth_note)
 
-    title = "[Redmine][%s] #%s" % (kind, issue_id)
+    # 标题只留人要用到的两样：单号（搜索/对账用）+ 工单主题；kind 冗余且占位
+    title = "#%s·%s" % (issue_id, issue_subject(detail_path, kind))
     task_body = {
         "title": title,
         "description": full_description,

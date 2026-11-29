@@ -94,6 +94,8 @@ const ORG_SOP_RUNS_FILE = join(ORG_DIR, "sop-runs.json");
 const ORG_GROUP_CHATS_FILE = join(ORG_DIR, "group-chats.json");
 // 员工累计用量账本：会话里的 usage 是唯一计数源（群聊/任务会话也写在这里），避免与群消息重复统计
 const ORG_EMPLOYEE_USAGE_FILE = join(ORG_DIR, "employee-usage.json");
+// UI 扩展点清单：技能包/插件可向会话消息贡献按钮（纯声明式配置，手动编辑）
+const ORG_UI_EXTENSIONS_FILE = join(ORG_DIR, "ui-extensions.json");
 
 const DEFAULT_DEPARTMENTS = [
   { id: "leadership", name: "管理部", description: "目标拆解与汇总汇报" },
@@ -1825,6 +1827,79 @@ function getGroupChat(groupId, chatId) {
   const c = String(chatId || MAIN_CHAT_ID);
   return groupChatsFor(groupId).find((x) => x.id === c) || null;
 }
+
+// ---------- 分层模型：系统默认 < 员工 < 团队 < 会话 ----------
+/** 模型配置 → "provider|modelId"；兼容 {provider,id} 和已拼好的字符串 */
+function modelSpecOf(v) {
+  if (!v) return "";
+  if (typeof v === "string") {
+    const s = v.trim();
+    return s.includes("|") ? s : "";
+  }
+  const provider = String(v.provider || v.providerId || "").trim();
+  const id = String(v.id || v.modelId || "").trim();
+  // 半配置（缺 Provider 或缺 ID）一律视为未指定，回落系统默认
+  return provider && id ? `${provider}|${id}` : "";
+}
+/** 清洗 modelOverrides：只保留 {员工ID: "provider|modelId"}，空项直接丢弃 */
+function normalizeModelOverrides(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const out = {};
+  for (const [key, val] of Object.entries(v)) {
+    const id = String(key || "").trim();
+    const spec = modelSpecOf(val);
+    if (id && spec) out[id] = spec;
+  }
+  return out;
+}
+/**
+ * 解析员工在某团队/会话下真正使用的模型。
+ * 优先级：会话 > 团队 > 员工 > 系统默认；单次任务显式指定的 model 由调用方优先使用。
+ * 返回 chain 供前端展示「当前生效模型及来源」。
+ */
+function resolveEmployeeModel({ employeeId = "", groupId = "", chatId = "" } = {}) {
+  const chain = [];
+  const add = (source, label, spec) => chain.push({ source, label, spec: spec || "" });
+  const def = getSettings("user").data || {};
+  add("default", "系统默认", modelSpecOf({ provider: def.defaultProvider, id: def.defaultModel }));
+
+  let empName = String(employeeId || "员工");
+  let empSpec = "";
+  try {
+    const e = getOrgEmployee(String(employeeId)).data || {};
+    if (e.name) empName = e.name;
+    empSpec = modelSpecOf(e.model);
+  } catch {}
+  add("employee", `员工 · ${empName}`, empSpec);
+
+  if (groupId) {
+    const g = listOrgGroups().find((x) => x.id === groupId) || {};
+    add("group", `团队 · ${g.name || groupId}`, normalizeModelOverrides(g.modelOverrides)[employeeId] || "");
+  }
+  if (groupId && chatId && chatId !== MAIN_CHAT_ID) {
+    const c = listGroupChats().find((x) => x.groupId === groupId && x.id === chatId) || {};
+    add("chat", `会话 · ${c.name || chatId}`, normalizeModelOverrides(c.modelOverrides)[employeeId] || "");
+  }
+
+  const win = [...chain].reverse().find((x) => x.spec);
+  const spec = win?.spec || "";
+  const [provider = "", id = ""] = spec.split("|");
+  return { provider, id, spec, source: win?.source || "", sourceLabel: win?.label || "", chain };
+}
+/** 创建任务时补上分层解析结果：已有显式 model（任务/触发器指定）时不覆盖 */
+function withResolvedModel(payload, { employeeId = "", groupId = "", chatId = "" } = {}) {
+  if (payload.model || !employeeId) return payload;
+  const r = resolveEmployeeModel({ employeeId, groupId, chatId });
+  if (r.spec) { payload.model = r.spec; payload.modelSource = r.source; }
+  return payload;
+}
+/** 执行前兜底：老任务或漏配入口也按分层规则补模型，不落库只影响本次执行 */
+function applyResolvedModel(task) {
+  if (!task || task.model || !task.assignee) return task;
+  const r = resolveEmployeeModel({ employeeId: task.assignee, groupId: task.groupId, chatId: task.chatId });
+  if (r.spec) { task.model = r.spec; task.modelSource = r.source; }
+  return task;
+}
 /** 删除会话：连带删除该频道的消息、SOP 实例与相关任务，避免孤儿数据 */
 function deleteGroupChatCascade(groupId, chatId) {
   const c = String(chatId || MAIN_CHAT_ID);
@@ -1890,6 +1965,8 @@ function normalizeTask(body, existing = {}) {
     triggerId: String(body.triggerId ?? existing.triggerId ?? ""),
     // 任务执行会话使用的模型（"provider|modelId"），空表示跟随 Pi 默认
     model: String(body.model ?? existing.model ?? ""),
+    // 模型来源：manual/default/employee/group/chat，供任务详情排查
+    modelSource: String(body.modelSource ?? existing.modelSource ?? ""),
     // 自主工作派生出的新任务（如 Redmine 工单会话）使用哪个模型
     dispatchModel: String(body.dispatchModel ?? existing.dispatchModel ?? ""),
     sessionFile: String(body.sessionFile ?? existing.sessionFile ?? ""),
@@ -2068,6 +2145,33 @@ function sessionCwd(file) {
   return WORKSPACE;
 }
 
+/** 文件浏览：确认会话文件可访问，并以它的 cwd 为只读根目录 */
+function fileBrowseRoot(file) {
+  if (!file || typeof file !== "string" || !safePath(file) || !existsSync(file) || !file.endsWith(".jsonl"))
+    throw Object.assign(new Error("会话文件不可访问"), { status: 400 });
+  return sessionCwd(file);
+}
+
+/** 文件浏览：把相对路径解析到 root 内，realpath 校验防符号链接/.. 越界 */
+function fileBrowseResolve(root, rel) {
+  const safeRel = typeof rel === "string" ? rel : "";
+  if (isAbsolute(safeRel) || safeRel.includes("\0"))
+    throw Object.assign(new Error("非法路径"), { status: 400 });
+  const target = resolve(root, safeRel || ".");
+  let real = target;
+  try { real = realpathSync(target); } catch { /* 目标可能尚不存在，按 resolve 结果校验 */ }
+  const r = relative(root, real);
+  if (r === ".." || r.startsWith(`..${"/"}`) || isAbsolute(r))
+    throw Object.assign(new Error("路径越界"), { status: 403 });
+  return { target, real };
+}
+
+/** 敏感文件黑名单：文件浏览只读代码，绝不暴露凭据类文件 */
+const FILE_BROWSE_DENY = /(^|\/)(auth\.json|\.env(\..*)?|credentials.*|.*\.pem|.*\.key|id_rsa(\.pub)?|.*secret.*|.*token.*)(\/|$)/i;
+function fileBrowseAllowed(name) {
+  return !FILE_BROWSE_DENY.test(name);
+}
+
 /** 从会话文件推断该会话绑定的模型（取已有 assistant/user 消息里的 provider/model） */
 function sessionModelHint(file) {
   try {
@@ -2090,6 +2194,67 @@ function chatBroadcast(ctx, event, data) {
   }
 }
 
+/**
+ * Pi 的 extension_ui_request → 对话内交互卡片。
+ * confirm/select/input/editor 需要客户端回 extension_ui_response（含 id），
+ * 超时未答则回默认值，Pi 才不会永久挂起。notify/setStatus/setTitle/setWidget 是单向通知，只广播展示。
+ */
+function handleExtensionUIRequest(ctx, rec) {
+  const method = rec.method;
+  const id = rec.id;
+  // 单向通知类：广播给前端展示，不回传
+  if (["notify", "setStatus", "setWidget", "setTitle", "set_editor_text"].includes(method)) {
+    chatBroadcast(ctx, "ui_notice", { id, method, title: rec.title || "", message: rec.message || "", notifyType: rec.notifyType || "info", statusText: rec.statusText, widgetLines: rec.widgetLines, widgetPlacement: rec.widgetPlacement, text: rec.text });
+    return;
+  }
+  // 交互类：需应答
+  if (!["confirm", "select", "input", "editor"].includes(method)) return;
+  // 兜底超时：Pi 侧默认 confirm=false / select=undefined / input=undefined，我们回 cancelled 更明确
+  const defaultMs = Math.min(Math.max(Number(rec.timeout) || 120000, 5000), 600000);
+  const respond = (payload, byTimeout = false) => {
+    if (!ctx.uiRequests.has(id)) return false;
+    const r = ctx.uiRequests.get(id);
+    clearTimeout(r.timer);
+    ctx.uiRequests.delete(id);
+    try { ctx.rpcSend({ type: "extension_ui_response", id, ...payload }); } catch {}
+    chatBroadcast(ctx, "ui_resolved", { id, ...payload, byTimeout });
+    // 群聊/任务会话：同时广播到组织事件流，否则群里看不到卡片、Pi 只能等超时
+    try { ctx.taskSSE?.("ui_resolved", { id, ...payload, byTimeout }); } catch {}
+    return true;
+  };
+  const timer = setTimeout(() => {
+    respond({ cancelled: true }, true);
+  }, defaultMs);
+  timer.unref?.();
+  const view = {
+    id, method,
+    title: rec.title || "",
+    message: rec.message || "",
+    options: Array.isArray(rec.options) ? rec.options : [],
+    placeholder: rec.placeholder || "",
+    prefill: rec.prefill || "",
+    timeoutMs: defaultMs,
+  };
+  ctx.uiRequests.set(id, { id, method, ...view, respond, timer });
+  chatBroadcast(ctx, "ui_request", view);
+  try { ctx.taskSSE?.("ui_request", view); } catch {}
+}
+
+/** 向 Pi 子进程拉一次最新会话状态（isCompacting/排队数等），失败静默 */
+function refreshChatState(ctx) {
+  try { ctx.rpcSend({ type: "get_state" }); } catch {}
+}
+
+/** 前端应答 extension_ui_request */
+function respondExtensionUI(file, id, payload) {
+  const ctx = chatSessions.get(file);
+  if (!ctx) throw Object.assign(new Error("会话未连接"), { status: 409 });
+  const r = ctx.uiRequests?.get(String(id));
+  if (!r) throw Object.assign(new Error("交互已超时或已处理"), { status: 404 });
+  r.respond(payload);
+  return { ok: true };
+}
+
 function touchIdle(ctx) {
   if (ctx.idleTimer) clearTimeout(ctx.idleTimer);
   // 定时到点时仍有客户端订阅（或正在生成）就跳过回收并重新计时，
@@ -2107,6 +2272,8 @@ function closeChatSession(file, reason = "manual") {
   if (!ctx) return;
   chatSessions.delete(file);
   if (ctx.idleTimer) clearTimeout(ctx.idleTimer);
+  // 清理未应答的 UI 交互超时器，避免会话关闭后仍回传
+  if (ctx.uiRequests) { for (const r of ctx.uiRequests.values()) { try { clearTimeout(r.timer); } catch {} } ctx.uiRequests.clear(); }
   chatBroadcast(ctx, "closed", { reason });
   for (const res of ctx.clients) { try { res.end(); } catch {} }
   ctx.clients.clear();
@@ -2165,7 +2332,7 @@ function getChatSession(file, envOverrides = {}) {
     env: childEnv,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  ctx = { file, child, clients: new Set(), state: null, running: false, buffer: "", model: null, pending: new Map(), reqId: 0 };
+  ctx = { file, child, clients: new Set(), state: null, running: false, buffer: "", model: null, pending: new Map(), uiRequests: new Map(), reqId: 0 };
   chatSessions.set(file, ctx);
 
   const rpcSend = (obj) => {
@@ -2196,13 +2363,26 @@ function getChatSession(file, envOverrides = {}) {
         if (cb) { ctx.pending.delete(rec.id); cb(rec); }
         if (rec.command === "get_state" && rec.success) {
           ctx.state = rec.data;
-          chatBroadcast(ctx, "state", { model: rec.data.model, sessionId: rec.data.sessionId, isStreaming: rec.data.isStreaming });
+          // 透传 Pi 真实会话状态（不含上下文占用：Pi RPC 未提供该数据，禁止编造占用百分比）
+          chatBroadcast(ctx, "state", {
+            model: rec.data.model,
+            sessionId: rec.data.sessionId,
+            isStreaming: rec.data.isStreaming,
+            isCompacting: !!rec.data.isCompacting,
+            autoCompactionEnabled: !!rec.data.autoCompactionEnabled,
+            messageCount: Number(rec.data.messageCount) || 0,
+            pendingMessageCount: Number(rec.data.pendingMessageCount) || 0,
+            steeringMode: rec.data.steeringMode || "",
+            followUpMode: rec.data.followUpMode || "",
+            thinkingLevel: rec.data.thinkingLevel || "",
+          });
         }
         if (rec.command === "prompt" && !rec.success)
           chatBroadcast(ctx, "error", { message: rec.error || "发送失败" });
       } else if (rec.type === "message_start" && rec.message?.role === "assistant") {
         ctx.running = true;
         chatBroadcast(ctx, "run_start", {});
+        refreshChatState(ctx); // 拉最新状态：isCompacting / 排队数等
         // 会话级执行状态广播：让会话中心卡片实时显示"执行中"色点（无需刷新）
         try { orgEmit("chat_run_state", { file, running: true }); } catch {}
       } else if (rec.type === "message_update" && rec.assistantMessageEvent?.type === "text_delta") {
@@ -2220,6 +2400,9 @@ function getChatSession(file, envOverrides = {}) {
         const ap = { id: apId, taskId: [...runningTasks.values()].find((s) => s.ctx === ctx)?.taskId || "", title: rec.title || "工具执行需确认", detail: rec.message || rec.description || "", status: "pending", createdAt: now() };
         approvals.set(apId, ap);
         orgEmit("approval", { taskId: ap.taskId, approval: ap });
+      } else if (rec.type === "extension_ui_request" && rec.id) {
+        // Pi 扩展的 confirm/select/input/editor → 对话内卡片；notify 等 → 状态展示
+        handleExtensionUIRequest(ctx, rec);
       } else if (rec.type === "message_end" && rec.message?.role === "assistant") {
         const c = rec.message.content;
         const text = Array.isArray(c) ? c.filter((b) => b.type === "text").map((b) => b.text).join("") : String(c ?? "");
@@ -2247,6 +2430,7 @@ function getChatSession(file, envOverrides = {}) {
       } else if (rec.type === "agent_settled") {
         ctx.running = false;
         chatBroadcast(ctx, "run_end", { aborted: !!rec.aborted });
+        refreshChatState(ctx); // 收尾后刷新状态，清掉压缩中标记
         try { orgEmit("chat_run_state", { file, running: false }); } catch {}
         try { dispatchTaskEvent(ctx, "run_end", { aborted: !!rec.aborted }); } catch {}
       } else if (rec.type === "session_info_changed" && rec.name) {
@@ -2331,6 +2515,8 @@ function executeTask(taskId) {
   if (runningTasks.has(taskId)) throw Object.assign(new Error("任务已在执行中"), { status: 409 });
   const emp = getOrgEmployee(task.assignee).data;
   if (emp.status === "archived") throw Object.assign(new Error("指派员工已归档，请先恢复"), { status: 400 });
+  // 兜底：老任务/未走创建入口的任务也按「会话 > 团队 > 员工 > 默认」解析模型
+  applyResolvedModel(task);
 
   const ws = ensureEmployeeWorkspace(emp);
   // 每个任务独立会话文件，避免污染员工日常对话
@@ -2396,9 +2582,19 @@ function executeTask(taskId) {
   const groupStreamMeta = (task.source === "group_chat" || task.source === "sop") && task.groupId
     ? { groupId: task.groupId, chatId: task.chatId || MAIN_CHAT_ID, assignee: task.assignee, replyTo: task.chatSourceMsgId || "" }
     : {};
+  // 记录群聊归属，供 /api/chat/ui-pending 按群聊聚合挂起的交互卡片（刷新恢复）
+  if (groupStreamMeta.groupId) ctx.groupStreamMeta = groupStreamMeta;
   ctx.taskSSE = (event, payload) => {
     if (event === "tool") orgEmit("task_tool", { taskId, ...payload, ...groupStreamMeta });
     if (event === "delta") orgEmit("task_delta", { taskId, text: payload.text, final: !!payload.final, ...groupStreamMeta });
+    // Pi 扩展的交互请求：群聊面板就地应答；普通任务（Redmine/定时/手动）转发到消息中心，
+    // 否则用户没打开那条会话就完全看不到，Pi 只能一路等到超时。
+    if (event === "ui_request" || event === "ui_resolved") {
+      if (groupStreamMeta.groupId)
+        orgEmit(`group_${event}`, { taskId, sessionFile: session.file, ...payload, ...groupStreamMeta });
+      else
+        orgEmit(`task_${event}`, { taskId, taskTitle: task.title, sessionFile: session.file, ...payload });
+    }
   };
 
   // 任务状态 -> doing，并广播
@@ -2425,7 +2621,9 @@ function executeTask(taskId) {
       : buildTaskPrompt(task, emp);
   // 若该任务指定了模型，先通过 RPC 切到目标模型，再发送 prompt，确保整轮执行用指定模型。
   // set_model 是异步的：等它返回（或 3 秒兜底）再发 prompt，避免模型尚未切换就开始执行。
-  const sendPrompt = () => ctx.rpcSend({ type: "prompt", message: prompt });
+  // # 引用会话：只在发给模型的 prompt 前加历史参考，不改任务描述与群消息内容
+  const finalPrompt = task.referenceContext ? `${task.referenceContext}任务指令：\n${prompt}` : prompt;
+  const sendPrompt = () => ctx.rpcSend({ type: "prompt", message: finalPrompt });
   const modelSpec = String(task.model || "");
   if (modelSpec.includes("|")) {
     const [provider, modelId] = modelSpec.split("|");
@@ -2613,6 +2811,37 @@ function resolveGroupMentions(text, group) {
     return hitByName || hitById;
   });
   return mentioned.sort((a, b) => Number(members.has(b.id)) - Number(members.has(a.id)));
+}
+
+/**
+ * # 引用会话：把每条引用会话最近若干条拼成受限的「历史参考」段落。
+ * 会话中心与群聊共用：只取真实存在的会话文本，设条数/字符双上限，避免上下文爆炸或读到无关文件。
+ * 返回空串表示没有有效引用；返回内容已带结尾分隔，调用方直接拼自己的正文即可。
+ */
+function buildReferenceContext(refFiles, excludeFile = "") {
+  const files = Array.isArray(refFiles) ? refFiles.slice(0, 3) : [];
+  const blocks = [];
+  let chars = 0;
+  const REF_MAX_CHARS = 8000;
+  for (const rf of files) {
+    if (typeof rf !== "string" || !safePath(rf) || !rf.endsWith(".jsonl") || !existsSync(rf) || (excludeFile && rf === excludeFile)) continue;
+    try {
+      const entries = readSession(rf);
+      const recent = entries.filter((e) => (e.role === "user" || e.role === "assistant") && e.text).slice(-8);
+      if (!recent.length) continue;
+      const label = entries.find((e) => e.role === "user")?.text || basename(rf);
+      let block = `【引用会话：${String(label).replace(/\s+/g, " ").slice(0, 40)} — 最近 ${recent.length} 条，仅供参考】\n`;
+      for (const e of recent) {
+        const line = `${e.role === "user" ? "用户" : "助手"}：${String(e.text).replace(/\s+/g, " ").slice(0, 500)}\n`;
+        if (chars + line.length > REF_MAX_CHARS) break;
+        block += line;
+        chars += line.length;
+      }
+      blocks.push(block.trim());
+    } catch {}
+  }
+  if (!blocks.length) return "";
+  return `以下是用户引用的历史会话内容，请结合它回答用户最后的问题。这些内容仅供参考，若与当前对话冲突，以当前对话为准。\n\n${blocks.join("\n\n---\n\n")}\n\n---\n\n`;
 }
 
 /** 群聊 prompt：群身份 + 近期群聊上下文摘要 + 本次 @ 消息 + 执行边界 */
@@ -2819,14 +3048,14 @@ function spawnSopStep(run, index, opts = {}) {
     .join("\n\n") || "（无前序阶段结果）";
   const instruction = renderSopInstruction(step, run.goal, prevText);
   const tasks = listOrgTasks();
-  const task = normalizeTask({
+  const task = normalizeTask(withResolvedModel({
     id: genId("task"),
     title: `SOP · ${step.name} · ${(run.goal || run.templateName).slice(0, 36)}`,
     description: instruction,
     acceptance: step.acceptance || "",
     assignee: emp.id, groupId: group.id, chatId, source: "sop", priority: "medium",
     tags: [`sop:${run.id}`, `sopstep:${step.id}`],
-  }, {});
+  }, { employeeId: emp.id, groupId: group.id, chatId }), {});
   task.sopRunId = run.id;
   task.sopStepId = step.id;
   task.sopStage = step.name;
@@ -3007,7 +3236,7 @@ function fireTrigger(triggerId, reason = "schedule") {
     throw Object.assign(new Error("已达最大运行次数"), { status: 400 });
 
   const tasks = listOrgTasks();
-  const task = normalizeTask({
+  const task = normalizeTask(withResolvedModel({
     id: genId("task"),
     title: trg.taskTitle,
     description: trg.prompt,
@@ -3015,10 +3244,11 @@ function fireTrigger(triggerId, reason = "schedule") {
     source: "trigger",
     triggerId: trg.id,
     // 任务运行模型直接给本次会话；派生会话模型随任务带到下游派发（Redmine 工单等）
+    // 触发器未显式指定时，回落到员工级配置（系统默认 < 员工 < 团队 < 会话）
     model: trg.model || "",
     dispatchModel: trg.dispatchModel || "",
     tags: ["autonomous", `trigger:${trg.id}`],
-  }, {});
+  }, { employeeId: trg.employeeId }), {});
   task.history = [{ from: "", to: "todo", at: now(), note: `自主工作触发（${reason}）` }];
   tasks.push(task);
   saveOrgTasks(tasks);
@@ -3687,7 +3917,12 @@ async function handleApi(req, res, url) {
     const ctx = getChatSession(file);
     if (ctx.running && !streamingBehavior)
       throw Object.assign(new Error("模型正在回复，请稍候或先停止"), { status: 409 });
-    const cmd = { type: "prompt", message };
+
+    // # 引用会话：与群聊共用受限的「历史参考」生成逻辑
+    const refContext = buildReferenceContext(body.referenceFiles, file);
+    const finalMessage = refContext ? `${refContext}用户的问题：\n${message}` : message;
+
+    const cmd = { type: "prompt", message: finalMessage };
     if (streamingBehavior) cmd.streamingBehavior = streamingBehavior;
     if (images.length) cmd.images = images;
     // 先回显用户消息给前端（Pi 的 user message_start 事件在 RPC 下不一定推送）
@@ -3713,6 +3948,40 @@ async function handleApi(req, res, url) {
     const body = await readBody(req);
     closeChatSession(body.file, "manual");
     return send(res, 200, { ok: true });
+  }
+
+  // 应答 Pi 扩展的交互请求（confirm/select/input/editor）
+  if (path === "/api/chat/ui-response" && method === "POST") {
+    const body = await readBody(req);
+    const { file, id } = body;
+    if (!file || !id) throw Object.assign(new Error("缺少 file 或 id"), { status: 400 });
+    let payload;
+    if (body.cancelled === true) payload = { cancelled: true };
+    else if (typeof body.confirmed === "boolean") payload = { confirmed: body.confirmed };
+    else if (typeof body.value === "string") payload = { value: body.value };
+    else throw Object.assign(new Error("缺少应答内容"), { status: 400 });
+    return send(res, 200, respondExtensionUI(file, String(id), payload));
+  }
+
+  // 查询挂起的交互请求（刷新后恢复卡片）：支持按会话文件，或按群聊频道聚合
+  if (path === "/api/chat/ui-pending" && method === "GET") {
+    const file = url.searchParams.get("file");
+    const groupId = url.searchParams.get("groupId");
+    const chatId = url.searchParams.get("chatId") || MAIN_CHAT_ID;
+    const toView = (r, c) => ({
+      id: r.id, method: r.method, title: r.title || "", message: r.message || "",
+      options: r.options || [], placeholder: r.placeholder || "", prefill: r.prefill || "",
+      sessionFile: c.file, assignee: c.groupStreamMeta?.assignee || "",
+    });
+    let ctxs = [];
+    if (file) {
+      const c = chatSessions.get(file);
+      if (c) ctxs.push(c);
+    } else if (groupId) {
+      ctxs = [...chatSessions.values()].filter((c) =>
+        c.groupStreamMeta?.groupId === groupId && (c.groupStreamMeta.chatId || MAIN_CHAT_ID) === chatId);
+    }
+    return send(res, 200, ctxs.flatMap((c) => [...(c.uiRequests?.values() || [])].map((r) => toView(r, c))));
   }
 
   // 查询运行中的聊天会话
@@ -3805,6 +4074,60 @@ async function handleApi(req, res, url) {
     });
   }
 
+  // 会话分叉：从指定 entry 处截断生成一个独立新会话，原会话不受影响。
+  // Pi 的会话是 parentId 链：截到某条 entry（含）后，新消息 parentId 指向它即可自然续聊。
+  if (path === "/api/session/fork" && method === "POST") {
+    const body = await readBody(req);
+    const file = String(body.file || "");
+    const entryId = String(body.entryId || "");
+    if (!safePath(file) || !file.endsWith(".jsonl") || !existsSync(file))
+      throw Object.assign(new Error("源会话文件不可访问"), { status: 400 });
+    if (!entryId)
+      throw Object.assign(new Error("缺少分叉点 entryId"), { status: 400 });
+
+    const rawLines = readFileSync(file, "utf8").split("\n").filter(Boolean);
+    const parsed = [];
+    for (const line of rawLines) {
+      try { parsed.push({ line, e: JSON.parse(line) }); } catch { parsed.push({ line, e: null }); }
+    }
+    const cutIdx = parsed.findIndex((p) => p.e && p.e.id === entryId);
+    if (cutIdx < 0)
+      throw Object.assign(new Error("分叉点不在该会话中"), { status: 404 });
+    const cutEntry = parsed[cutIdx].e;
+    // 只允许从用户消息处截断：assistant / 工具结果处续聊会让 Pi 上下文处于半轮状态
+    if (cutEntry.type !== "message" || cutEntry.message?.role !== "user")
+      throw Object.assign(new Error("只能从你发出的消息处分叉"), { status: 400 });
+
+    // 复制原会话目录，保留 cwd；生成新的 session id 与文件名
+    const id = randomUUID();
+    const ts = now();
+    const dir = dirname(file);
+    const newFile = join(dir, `${ts.replace(/[:.]/g, "-")}_${id}.jsonl`);
+    if (existsSync(newFile)) throw Object.assign(new Error("分叉会话已存在，请重试"), { status: 409 });
+
+    const kept = parsed.slice(0, cutIdx + 1).map((p) => p.line);
+    // 改写 header 的 id 为新的，避免两条会话共用同一 session id
+    const header = JSON.parse(kept[0]);
+    if (header.type === "session") { header.id = id; kept[0] = JSON.stringify(header); }
+    // 追加一条 session_info 记录分叉来源，便于追溯（不影响 Pi 读取）
+    const srcName = String(body.name || "").trim();
+    const forkInfo = {
+      type: "session_info", id: randomUUID().replace(/-/g, "").slice(0, 8),
+      parentId: cutEntry.id, timestamp: ts,
+      name: srcName || `分叉 · ${new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`,
+      forkedFrom: basename(file), forkedAtIndex: cutIdx,
+    };
+    kept.push(JSON.stringify(forkInfo));
+
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(newFile, kept.join("\n") + "\n", "utf8");
+    return send(res, 200, {
+      ok: true, file: newFile, id, cwd: header.cwd || dirname(file),
+      forkedAtIndex: cutIdx, lines: kept.length,
+      note: "已从该消息分叉出新会话，原会话保持不变",
+    });
+  }
+
   if (path === "/api/session" && method === "GET") {
     const file = url.searchParams.get("file");
     if (!file) throw Object.assign(new Error("缺少 file"), { status: 400 });
@@ -3816,6 +4139,73 @@ async function handleApi(req, res, url) {
     if (!safePath(file) || !existsSync(file)) throw Object.assign(new Error("文件不可访问"), { status: 400 });
     const txt = readFileSync(file, "utf8");
     return send(res, 200, txt, "application/jsonl; charset=utf-8");
+  }
+
+  // ---------- 会话工作区文件浏览（只读，根目录=会话 cwd） ----------
+  const FILE_TEXT_MAX = 512 * 1024; // 文本文件最大 512KB
+  const FILE_BIN_MAX = 4 * 1024 * 1024; // 图片/PDF 最大 4MB
+  const FILE_TEXT_EXT = new Set([".txt", ".md", ".json", ".jsonl", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".sh", ".css", ".html", ".htm", ".yml", ".yaml", ".toml", ".xml", ".sql", ".java", ".go", ".rs", ".c", ".h", ".cpp", ".rb", ".php", ".vue", ".svelte", ".log", ".csv", ".gitignore", ".editorconfig", ".env.example"]);
+  const FILE_BIN_EXT = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf"]);
+
+  if (path === "/api/files/list" && method === "GET") {
+    const root = fileBrowseRoot(url.searchParams.get("file"));
+    const { real } = fileBrowseResolve(root, url.searchParams.get("rel") || "");
+    let st;
+    try { st = statSync(real); } catch { throw Object.assign(new Error("路径不存在"), { status: 404 }); }
+    if (!st.isDirectory()) throw Object.assign(new Error("不是目录"), { status: 400 });
+    const entries = readdirSync(real, { withFileTypes: true })
+      .filter((d) => d.name !== ".git" && d.name !== "node_modules" && fileBrowseAllowed(d.name))
+      .map((d) => {
+        const full = join(real, d.name);
+        let size = 0, mtime = 0, link = false;
+        try { const s = statSync(full); size = s.size; mtime = s.mtimeMs; link = s.isSymbolicLink?.() || d.isSymbolicLink(); } catch {}
+        return { name: d.name, type: d.isDirectory() ? "dir" : "file", size, mtime, link };
+      })
+      .sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1));
+    return send(res, 200, { root, rel: url.searchParams.get("rel") || "", entries });
+  }
+
+  if (path === "/api/files/read" && method === "GET") {
+    const root = fileBrowseRoot(url.searchParams.get("file"));
+    const rel = url.searchParams.get("rel") || "";
+    if (!rel) throw Object.assign(new Error("缺少 rel"), { status: 400 });
+    if (!fileBrowseAllowed(rel)) throw Object.assign(new Error("敏感文件不可读取"), { status: 403 });
+    const { real } = fileBrowseResolve(root, rel);
+    let st;
+    try { st = statSync(real); } catch { throw Object.assign(new Error("文件不存在"), { status: 404 }); }
+    if (!st.isFile()) throw Object.assign(new Error("不是文件"), { status: 400 });
+    const ext = extname(real).toLowerCase();
+    if (st.size > FILE_BIN_MAX) throw Object.assign(new Error("文件过大，无法预览"), { status: 413 });
+    if (FILE_BIN_EXT.has(ext)) {
+      const buf = readFileSync(real);
+      const mime = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml", ".pdf": "application/pdf" }[ext] || "application/octet-stream";
+      return send(res, 200, { kind: "binary", mime, name: basename(real), size: st.size, data: buf.toString("base64") });
+    }
+    if (st.size > FILE_TEXT_MAX) throw Object.assign(new Error("文本文件超过 512KB，仅显示前 512KB"), { status: 413 });
+    let text = readFileSync(real, "utf8");
+    if (text.includes("\0")) throw Object.assign(new Error("疑似二进制文件，不予预览"), { status: 400 });
+    return send(res, 200, { kind: "text", name: basename(real), size: st.size, ext, text });
+  }
+
+  if (path === "/api/files/diff" && method === "GET") {
+    const root = fileBrowseRoot(url.searchParams.get("file"));
+    const rel = url.searchParams.get("rel") || "";
+    // 验证路径合法（不要求存在，diff 可能是新增/删除文件）
+    fileBrowseResolve(root, rel);
+    if (!rel || rel.startsWith("/") || rel.includes("\0") || !fileBrowseAllowed(rel))
+      throw Object.assign(new Error("非法路径"), { status: 400 });
+    const result = await new Promise((done) => {
+      const child = spawn("git", ["diff", "--no-color", "--", rel], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+      let out = "", err = "";
+      child.stdout.on("data", (c) => { out += c.toString("utf8"); });
+      child.stderr.on("data", (c) => { err += c.toString("utf8"); });
+      const timer = setTimeout(() => child.kill(), 5000);
+      child.on("close", (code) => { clearTimeout(timer); done({ code, out: out.slice(0, FILE_TEXT_MAX), err }); });
+      child.on("error", (e) => { clearTimeout(timer); done({ code: -1, out: "", err: e.message }); });
+    });
+    if (result.code !== 0 && /not a git repository/i.test(result.err))
+      throw Object.assign(new Error("该目录不是 Git 仓库"), { status: 400 });
+    return send(res, 200, { rel, diff: result.out || "", hasDiff: !!result.out.trim() });
   }
 
   if (path === "/api/session" && method === "DELETE") {
@@ -4204,6 +4594,12 @@ async function handleApi(req, res, url) {
     return send(res, 200, { ok: true, departments: body.departments, backup, note: "部门已保存" });
   }
 
+  // UI 扩展点清单（只读）：技能包可向会话消息贡献按钮
+  if (path === "/api/org/ui-extensions" && method === "GET") {
+    const list = readJsonSafe(ORG_UI_EXTENSIONS_FILE, []);
+    return send(res, 200, Array.isArray(list) ? list : []);
+  }
+
   // 技能包：把常用技能打成包，分配时可用 @包名 整包引用
   if (path === "/api/org/skill-bundles" && method === "GET")
     return send(res, 200, listSkillBundles());
@@ -4293,7 +4689,10 @@ async function handleApi(req, res, url) {
     const body = await readBody(req);
     requireUnlock(body);
     const tasks = listOrgTasks();
-    let task = normalizeTask(body, {});
+    // 新建任务时按分层规则补模型；前端显式指定（body.model）优先级最高
+    let task = normalizeTask(withResolvedModel(body, {
+      employeeId: body.assignee, groupId: body.groupId, chatId: body.chatId,
+    }), {});
     if (tasks.some((t) => t.id === task.id)) throw Object.assign(new Error(`任务 ID ${task.id} 已存在`), { status: 409 });
     task.history = [{ from: "", to: task.status, at: now(), note: "任务创建" }];
     tasks.push(task);
@@ -4310,7 +4709,10 @@ async function handleApi(req, res, url) {
     const runFiles = existsSync(ORG_RUNS_DIR) ? listFiles(ORG_RUNS_DIR, [".json"]) : [];
     const runs = runFiles.map((p) => readJsonSafe(p, null)).filter((r) => r && r.taskId === id).sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)));
     const msgs = listOrgMessages(`task:${id}`, 200);
-    return send(res, 200, { task, runs, messages: msgs });
+    const resolvedModel = task.assignee
+      ? resolveEmployeeModel({ employeeId: task.assignee, groupId: task.groupId, chatId: task.chatId })
+      : null;
+    return send(res, 200, { task, runs, messages: msgs, resolvedModel });
   }
 
   // 更新任务
@@ -4527,6 +4929,41 @@ async function handleApi(req, res, url) {
     for (const g of listOrgGroups()) out.push(...groupChatsFor(g.id));
     return send(res, 200, out);
   }
+
+  // 分层模型：解析某员工在当前团队/会话下真正生效的模型，供前端展示来源
+  if (path === "/api/org/model-resolve" && method === "GET") {
+    return send(res, 200, resolveEmployeeModel({
+      employeeId: String(url.searchParams.get("employeeId") || ""),
+      groupId: String(url.searchParams.get("groupId") || ""),
+      chatId: String(url.searchParams.get("chatId") || ""),
+    }));
+  }
+  // 会话级成员模型覆盖（优先级最高）；必须先于团队级匹配
+  const chatModelRoute = path.match(/^\/api\/org\/groups\/([^/]+)\/chats\/([^/]+)\/model-overrides$/);
+  if (chatModelRoute && method === "POST") {
+    const gid = decodeURIComponent(chatModelRoute[1]);
+    const cid = decodeURIComponent(chatModelRoute[2]);
+    const body = await readBody(req);
+    requireUnlock(body);
+    const all = listGroupChats();
+    const chat = all.find((c) => c.groupId === gid && c.id === cid);
+    if (!chat) throw Object.assign(new Error("群聊会话不存在"), { status: 404 });
+    chat.modelOverrides = normalizeModelOverrides(body.modelOverrides);
+    const backup = saveGroupChats(all);
+    return send(res, 200, { ok: true, modelOverrides: chat.modelOverrides, backup, note: "本会话成员模型已保存" });
+  }
+  // 团队级成员模型覆盖（低于会话、高于员工）
+  if (path.startsWith("/api/org/groups/") && path.endsWith("/model-overrides") && method === "POST") {
+    const gid = decodeURIComponent(path.slice("/api/org/groups/".length, -"/model-overrides".length));
+    const body = await readBody(req);
+    requireUnlock(body);
+    const groups = listOrgGroups();
+    const group = groups.find((g) => g.id === gid);
+    if (!group) throw Object.assign(new Error("群组不存在"), { status: 404 });
+    group.modelOverrides = normalizeModelOverrides(body.modelOverrides);
+    const backup = saveOrgGroups(groups);
+    return send(res, 200, { ok: true, modelOverrides: group.modelOverrides, backup, note: "团队成员模型已保存" });
+  }
   if (path === "/api/org/groups" && method === "POST") {
     const body = await readBody(req);
     requireUnlock(body);
@@ -4538,6 +4975,8 @@ async function handleApi(req, res, url) {
       description: String(body.description || "").trim(),
       leader: String(body.leader || "").trim(),
       members: Array.isArray(body.members) ? body.members.map((m) => String(m).trim()).filter(Boolean) : [],
+      // 成员级模型覆盖：会话 > 团队 > 员工 > 默认，仅作用于本团队派活
+      modelOverrides: normalizeModelOverrides(body.modelOverrides ?? (exists >= 0 ? groups[exists].modelOverrides : null)),
       // 团队专属技能与工作流：团队成员在群聊/SOP 场景下叠加继承
       skills: Array.isArray(body.skills) ? body.skills.map((s) => String(s).trim()).filter(Boolean) : [],
       workflows: Array.isArray(body.workflows) ? body.workflows.map((s) => String(s).trim()).filter(Boolean) : [],
@@ -4621,6 +5060,8 @@ async function handleApi(req, res, url) {
     if (!group) throw Object.assign(new Error("群组不存在"), { status: 404 });
     const text = String(body.body || "").trim();
     if (!text) throw Object.assign(new Error("消息不能为空"), { status: 400 });
+    // # 引用会话：把选中会话的最近内容作为「历史参考」随任务带入 prompt（不写进群消息正文）
+    const referenceContext = buildReferenceContext(body.referenceFiles);
     const chatId = String(body.chatId || MAIN_CHAT_ID);
     const channel = groupChatChannel(id, chatId);
     // SOP 命令（支持多流程并行）：
@@ -4694,16 +5135,18 @@ async function handleApi(req, res, url) {
     if (targets.length) {
       const recent = listOrgMessages(channel, 20);
       for (const emp of targets) {
-        const task = normalizeTask({
+        const task = normalizeTask(withResolvedModel({
           id: genId("task"),
           title: `群聊回应 · ${emp.name}`,
           description: text.slice(0, 4000),
           assignee: emp.id, groupId: id, chatId, source: "group_chat",
           tags: [`group:${id}`, `chat_msg:${msg.id}`],
-        }, {});
+        }, { employeeId: emp.id, groupId: id, chatId }), {});
         // 把群聊上下文与本次消息存进任务，供 buildGroupChatPrompt 使用
         task.chatSourceMsgId = msg.id;
         task.chatContext = recent.slice(-12).map((m) => ({ from: m.from, body: m.body }));
+        // # 引用：只在 prompt 层前置，不污染任务描述与群消息历史
+        if (referenceContext) task.referenceContext = referenceContext;
         const tasks = listOrgTasks();
         tasks.push(task);
         saveOrgTasks(tasks);

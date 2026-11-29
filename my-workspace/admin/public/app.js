@@ -262,6 +262,7 @@ function openPalettePop() {
   const btn = $("#paletteBtn");
   if (btn) btn.setAttribute("aria-expanded", "true");
   renderPaletteUI();
+  renderBackdropUI();
   // 顺手收起其他浮层，避免叠加
   closeTaskStatePopover?.(); closeSessionUsage?.(); closeSessionMenu?.();
 }
@@ -280,6 +281,9 @@ function applyTheme(theme) {
   $$(".theme-seg button").forEach((b) => b.classList.toggle("active", b.dataset.themeValue === theme));
   try { localStorage.setItem(THEME_KEY, theme); } catch {}
   applyPaletteTheme();
+  applyBackdropTheme?.();
+  // 浮层开着时同步重绘色板：浅/深主题各显示适配的一组颜色
+  if (!$("#palettePop")?.classList.contains("hidden")) renderBackdropUI?.();
 }
 
 function initTheme() {
@@ -314,6 +318,156 @@ function initTheme() {
   // auto 模式下跟随系统变化（明暗与派生色都要跟着重算）
   window.matchMedia("(prefers-color-scheme: light)").addEventListener?.("change", () => {
     if ($("#themeSelect")?.value === "auto") applyTheme("auto");
+  });
+  initBackdrop();
+}
+
+// ---------- 自定义背景：背景色 + 内置背景图 + 透明度 ----------
+const BACKDROP_KEY = "pi-admin-backdrop";
+const BD_DEFAULTS = { color: "", image: "", opacity: 32, surface: 16 };
+let backdropCfg = { ...BD_DEFAULTS };
+
+// 内置背景图：用 SVG / CSS 渐变生成，离线可用、无缓存问题。深浅主题各给一套配色。
+const BACKDROPS = [
+  { id: "", name: "无", thumb: "" },
+  { id: "aurora", name: "极光", css: (light) => light
+    ? "radial-gradient(1200px 620px at 78% -8%, rgba(109,94,240,.22), transparent 62%),radial-gradient(900px 520px at -6% 12%, rgba(34,211,238,.14), transparent 60%),radial-gradient(760px 520px at 50% 108%, rgba(240,120,200,.10), transparent 60%)"
+    : "radial-gradient(1200px 620px at 78% -8%, rgba(109,94,240,.34), transparent 62%),radial-gradient(900px 520px at -6% 12%, rgba(34,211,238,.18), transparent 60%),radial-gradient(760px 520px at 50% 108%, rgba(240,120,200,.14), transparent 60%)" },
+  { id: "grid", name: "网格", size: "40px 40px", css: (light) => `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><path d='M40 0H0V40' fill='none' stroke='${light ? "#6d5ef0" : "#9189ff"}' stroke-opacity='.5' stroke-width='1'/></svg>`)}")` },
+  { id: "dots", name: "星点", size: "24px 24px", css: (light) => `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24'><circle cx='12' cy='12' r='1.4' fill='${light ? "#6d5ef0" : "#a5a0ff"}' fill-opacity='.55'/></svg>`)}")` },
+  { id: "waves", name: "波浪", size: "480px 220px", css: (light) => `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns='http://www.w3.org/2000/svg' width='480' height='220'><path d='M0 120 Q120 60 240 120 T480 120' fill='none' stroke='${light ? "#6d5ef0" : "#9189ff"}' stroke-opacity='.45' stroke-width='2'/><path d='M0 160 Q120 100 240 160 T480 160' fill='none' stroke='${light ? "#22a5c4" : "#22d3ee"}' stroke-opacity='.35' stroke-width='2'/></svg>`)}")` },
+  { id: "topo", name: "等高线", size: "520px 520px", css: (light) => `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns='http://www.w3.org/2000/svg' width='520' height='520'><g fill='none' stroke='${light ? "#6d5ef0" : "#9189ff"}' stroke-opacity='.32' stroke-width='1'>${[60,110,160,210,260].map((r) => `<circle cx='260' cy='260' r='${r}'/>`).join("")}</g></svg>`)}")` },
+  { id: "diagonal", name: "斜纹", size: "32px 32px", css: (light) => `repeating-linear-gradient(45deg, ${light ? "rgba(109,94,240,.08)" : "rgba(145,137,255,.10)"} 0 1px, transparent 1px 16px)` },
+];
+
+// 背景色预设：按明暗主题分组。浅色主题只给浅色系，深色主题只给深色系，
+// 避免「浅色界面里摆一排深色块」的割裂感；第一项统一是「跟随主题」。
+const BD_COLORS = {
+  light: [
+    ["", "跟随主题"],
+    ["#f2f5fb", "云雾白"], ["#eef2f8", "冰川蓝"], ["#f4f1ec", "暖米"],
+    ["#edf5f0", "薄荷绿"], ["#f5f0f9", "淡紫"], ["#fcf0ec", "暖杏"],
+  ],
+  dark: [
+    ["", "跟随主题"],
+    ["#0c0e15", "墨黑"], ["#0e1524", "午夜蓝"], ["#0d1a17", "深墨绿"],
+    ["#171226", "暗紫"], ["#18181b", "炭灰"], ["#1c1318", "莓果棕"],
+  ],
+};
+
+function loadBackdropCfg() {
+  try {
+    const raw = localStorage.getItem(BACKDROP_KEY);
+    if (raw) {
+      const j = JSON.parse(raw);
+      const n = (v, def, max) => Number.isFinite(Number(v)) ? Math.max(0, Math.min(max, Number(v))) : def;
+      backdropCfg = {
+        color: typeof j.color === "string" ? j.color : "",
+        image: BACKDROPS.some((b) => b.id === j.image) ? j.image : "",
+        opacity: n(j.opacity, BD_DEFAULTS.opacity, 100),
+        surface: n(j.surface, BD_DEFAULTS.surface, 60),
+      };
+    }
+  } catch {}
+}
+function saveBackdropCfg() {
+  try { localStorage.setItem(BACKDROP_KEY, JSON.stringify(backdropCfg)); } catch {}
+}
+/** 应用自定义背景：底色写在背景层，图片写在图片子层（透明度独立可调），默认空时两层透明沿用主题渐变。
+    同时给 body 打标记：有自定义背景时，工作区面板转为半透明磨砂，让背景贯穿全局。 */
+function applyBackdropTheme() {
+  const layer = $("#appBackdrop"), img = $("#appBackdropImage");
+  if (!layer || !img) return;
+  const light = effectiveTheme() === "light";
+  layer.style.background = backdropCfg.color || "transparent";
+  const def = BACKDROPS.find((b) => b.id === backdropCfg.image);
+  if (def?.css) {
+    const css = def.css(light);
+    img.style.backgroundImage = Array.isArray(css) ? css.join(",") : css;
+    img.style.backgroundSize = def.size || "cover";
+    img.style.backgroundRepeat = def.id === "aurora" ? "no-repeat" : "repeat";
+    img.style.backgroundPosition = "center";
+    img.style.opacity = String((Number(backdropCfg.opacity) || 0) / 100);
+  } else {
+    img.style.backgroundImage = "";
+    img.style.opacity = "0";
+  }
+  const on = !!(backdropCfg.color || backdropCfg.image);
+  document.body.classList.toggle("bd-custom", on);
+  document.documentElement.style.setProperty("--bd-alpha", `${100 - (Number(backdropCfg.surface) || 0)}%`);
+}
+function renderBackdropUI() {
+  const light = effectiveTheme() === "light";
+  const colors = $("#bdColors");
+  if (colors) {
+    const presets = BD_COLORS[light ? "light" : "dark"];
+    colors.innerHTML = presets.map(([v, name]) => `<button class="bd-color ${backdropCfg.color === v ? "active" : ""}" data-color="${esc(v)}" title="${name}" style="background:${v || "linear-gradient(135deg,#0c0e15 50%,#f6f7fb 50%)"}"></button>`).join("");
+  }
+  const custom = $("#bdCustomColor");
+  if (custom && /^#[0-9a-fA-F]{6}$/.test(backdropCfg.color)) custom.value = backdropCfg.color;
+  const imgs = $("#bdImages");
+  if (imgs) {
+    imgs.innerHTML = BACKDROPS.map((b) => {
+      let preview = "var(--bg-3)";
+      if (b.css) {
+        const raw = b.css(light);
+        preview = Array.isArray(raw) ? raw.join(",") : raw;
+      }
+      return `<button class="bd-image ${backdropCfg.image === b.id ? "active" : ""}" data-image="${esc(b.id)}" title="${b.name || "无背景图"}"><span class="bd-image-thumb" style="background-image:${esc(preview)};background-size:${b.size || "cover"};background-position:center"></span><span class="bd-image-name">${b.name}</span></button>`;
+    }).join("");
+  }
+  const op = $("#bdOpacity"), opVal = $("#bdOpacityVal");
+  if (op) op.value = String(backdropCfg.opacity);
+  if (opVal) opVal.textContent = `${backdropCfg.opacity}%`;
+  const sf = $("#bdSurface"), sfVal = $("#bdSurfaceVal");
+  if (sf) sf.value = String(backdropCfg.surface);
+  if (sfVal) sfVal.textContent = `${backdropCfg.surface}%`;
+  const hint = $("#bdThemeHint");
+  if (hint) hint.textContent = light ? "当前浅色主题 · 已切换为浅色系" : "当前深色主题 · 已切换为深色系";
+}
+function initBackdrop() {
+  loadBackdropCfg();
+  applyBackdropTheme();
+  renderBackdropUI();
+  // 外观浮层 tab 切换
+  $$(".appearance-tab").forEach((tab) => tab.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const which = tab.dataset.apTab;
+    $$(".appearance-tab").forEach((t) => t.classList.toggle("active", t === tab));
+    $$(".appearance-pane").forEach((p) => p.classList.toggle("hidden", p.dataset.apPane !== which));
+  }));
+  $("#bdColors")?.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-color]");
+    if (!b) return;
+    backdropCfg.color = b.dataset.color;
+    saveBackdropCfg(); applyBackdropTheme(); renderBackdropUI();
+  });
+  $("#bdCustomColor")?.addEventListener("input", (e) => {
+    backdropCfg.color = e.target.value;
+    saveBackdropCfg(); applyBackdropTheme(); renderBackdropUI();
+  });
+  $("#bdImages")?.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-image]");
+    if (!b) return;
+    backdropCfg.image = b.dataset.image;
+    saveBackdropCfg(); applyBackdropTheme(); renderBackdropUI();
+  });
+  $("#bdOpacity")?.addEventListener("input", (e) => {
+    backdropCfg.opacity = Number(e.target.value) || 0;
+    const v = $("#bdOpacityVal"); if (v) v.textContent = `${backdropCfg.opacity}%`;
+    applyBackdropTheme();
+  });
+  $("#bdOpacity")?.addEventListener("change", () => saveBackdropCfg());
+  $("#bdSurface")?.addEventListener("input", (e) => {
+    backdropCfg.surface = Number(e.target.value) || 0;
+    const v = $("#bdSurfaceVal"); if (v) v.textContent = `${backdropCfg.surface}%`;
+    applyBackdropTheme();
+  });
+  $("#bdSurface")?.addEventListener("change", () => saveBackdropCfg());
+  $("#bdReset")?.addEventListener("click", () => {
+    backdropCfg = { ...BD_DEFAULTS };
+    saveBackdropCfg(); applyBackdropTheme(); renderBackdropUI();
+    toast("背景已恢复默认", "ok");
   });
 }
 
@@ -446,10 +600,13 @@ function mentionPick(i) {
   input.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
-function mentionOnInput(e) { mentionDetect(e.target); }
+function mentionOnInput(e) {
+  // # 引用优先：命中 # 查询时不触发 @ 提及，避免两个浮层互相打架
+  if (!refDetect(e.target)) mentionDetect(e.target);
+}
 
 /** 失焦时延迟关闭，给鼠标点击浮层留时间（浮层用 onmousedown 已 preventDefault） */
-function mentionOnBlur() { setTimeout(() => mentionHide(), 120); }
+function mentionOnBlur() { setTimeout(() => { mentionHide(); refHide(); }, 120); }
 
 /** 在 keydown 里优先处理提及导航，返回 true 表示已消费该按键 */
 function mentionKeydown(e) {
@@ -472,6 +629,155 @@ function mentionKeydown(e) {
     if (ms.length) { e.preventDefault(); mentionPick(mentionState.index); return true; }
   }
   if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); mentionHide(); return true; }
+  return false;
+}
+
+// ---------- # 引用会话：输入 # 选一条会话，把其最近内容作为历史参考注入本轮 ----------
+// scope 区分输入框来源：会话中心用 chatRefs，群聊用 gcRefs，共用同一个浮层与候选逻辑
+const refState = { input: null, start: -1, query: "", matches: [], index: 0, scope: "chat" };
+let chatRefs = []; // 当前输入框已选的引用 [{ file, name }]
+let gcRefs = [];   // 群聊输入框已选的引用 [{ file, name }]
+
+/** 从光标前找最近的 # 查询片段（与 @ 提及互斥：同一位置只认一种） */
+function refDetect(input) {
+  const pos = input.selectionStart;
+  const before = input.value.slice(0, pos);
+  const m = /(?:^|[\s(（])#([^\s#]*)$/.exec(before);
+  if (!m) { refHide(); return false; }
+  const query = m[1];
+  const start = pos - query.length - 1;
+  const q = query.toLowerCase();
+  // 候选：本归属的会话优先，排除当前会话，按最近活动排序（sessionsCache 已排序）
+  const matches = (sessionsCache || [])
+    .filter((s) => s.file !== chatFile && s.file)
+    .filter((s) => {
+      if (!q) return true;
+      const label = sessionDisplayLabel(s.name || s.file);
+      return `${label} ${s.employeeName || ""} ${s.file}`.toLowerCase().includes(q);
+    })
+    .slice(0, 8);
+  refState.input = input;
+  refState.scope = input.id === "gcInput" ? "gc" : "chat";
+  refState.start = start;
+  refState.query = query;
+  refState.matches = matches;
+  refState.index = 0;
+  refRender();
+  return true;
+}
+
+function refRender() {
+  const pop = $("#refPopup");
+  if (!pop) return;
+  const ms = refState.matches;
+  if (!ms.length) {
+    pop.innerHTML = `<div class="mention-empty">${refState.query ? `没有匹配「${esc(refState.query)}」的会话` : "暂无可引用的会话"}</div>`;
+  } else {
+    pop.innerHTML = `<div class="mention-head"><b>引用会话</b><span>↑↓ 选择 · Enter 确认 · 取最近若干条作为参考</span></div>` +
+      ms.map((s, i) => {
+        const label = sessionDisplayLabel(s.name || s.file);
+        const sub = `${s.employeeName || (s.employeeId ? "员工会话" : "普通会话")} · ${s.messageCount || 0} 条`;
+        return `<div class="mention-item ${i === refState.index ? "active" : ""}" data-ref-i="${i}" onmousedown="event.preventDefault();refPick(${i})" role="option">
+          <span class="mention-avatar">#</span>
+          <span class="mention-meta"><b>${esc(label)}</b><small>${esc(sub)}</small></span>
+        </div>`;
+      }).join("");
+  }
+  pop.classList.remove("hidden");
+  refReposition();
+}
+
+function refReposition() {
+  const pop = $("#refPopup");
+  const input = refState.input;
+  if (!pop || !input || pop.classList.contains("hidden")) return;
+  const r = input.getBoundingClientRect();
+  const pw = pop.offsetWidth, ph = pop.offsetHeight;
+  let top = r.top - ph - 8;
+  if (top < 8) top = Math.min(r.bottom + 8, window.innerHeight - ph - 8);
+  let left = Math.max(8, Math.min(r.left, window.innerWidth - pw - 8));
+  pop.style.left = `${left}px`;
+  pop.style.top = `${Math.max(8, top)}px`;
+}
+
+function refHide() {
+  $("#refPopup")?.classList.add("hidden");
+  refState.input = null;
+  refState.start = -1;
+  refState.query = "";
+  refState.matches = [];
+  refState.index = 0;
+}
+
+/** 选中会话：把光标前 #query 替换为引用标签，并登记到 chatRefs */
+function refPick(i) {
+  const s = refState.matches[i];
+  const input = refState.input;
+  const start = refState.start;
+  const scope = refState.scope;
+  if (!s || !input || start < 0) return;
+  const pos = input.selectionStart;
+  const label = sessionDisplayLabel(s.name || s.file);
+  const tag = `[#引用:${label}] `;
+  input.value = input.value.slice(0, start) + tag + input.value.slice(pos);
+  if (scope === "gc") gcRefs.push({ file: s.file, name: label });
+  else chatRefs.push({ file: s.file, name: label });
+  const caret = start + tag.length;
+  refHide();
+  input.focus();
+  input.setSelectionRange(caret, caret);
+  if (scope === "gc") gcRenderRefs(); else renderChatRefs();
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+/** 在输入框上方渲染已选引用 chips（可移除） */
+function renderChatRefs() {
+  let box = $("#chatRefs");
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "chatRefs";
+    box.className = "chat-refs hidden";
+    const shell = $("#chatInputShell");
+    shell?.insertBefore(box, shell.firstChild);
+  }
+  if (!box) return;
+  if (!chatRefs.length) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+  box.classList.remove("hidden");
+  box.innerHTML = chatRefs.map((r, i) => `<span class="chat-ref-chip"># ${esc(r.name)}<button type="button" onclick="removeChatRef(${i})" title="移除引用" aria-label="移除引用">×</button></span>`).join("");
+}
+function removeChatRef(i) {
+  chatRefs.splice(i, 1);
+  renderChatRefs();
+}
+/** 群聊输入框的已选引用 chips：挂到 gcInputShell，与会话中心互不干扰 */
+function gcRenderRefs() {
+  let box = $("#gcRefs");
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "gcRefs";
+    box.className = "chat-refs hidden";
+    const shell = $("#gcInputShell");
+    shell?.insertBefore(box, shell.firstChild);
+  }
+  if (!box) return;
+  if (!gcRefs.length) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+  box.classList.remove("hidden");
+  box.innerHTML = gcRefs.map((r, i) => `<span class="chat-ref-chip"># ${esc(r.name)}<button type="button" onclick="removeGcRef(${i})" title="移除引用" aria-label="移除引用">×</button></span>`).join("");
+}
+function removeGcRef(i) {
+  gcRefs.splice(i, 1);
+  gcRenderRefs();
+}
+
+/** keydown：# 浮层的导航优先于 @；返回 true 表示已消费 */
+function refKeydown(e) {
+  const pop = $("#refPopup");
+  if (!pop || pop.classList.contains("hidden") || !refState.input) return false;
+  const ms = refState.matches;
+  if (e.key === "ArrowDown") { e.preventDefault(); if (ms.length) refState.index = (refState.index + 1) % ms.length; refRender(); return true; }
+  if (e.key === "ArrowUp") { e.preventDefault(); if (ms.length) refState.index = (refState.index - 1 + ms.length) % ms.length; refRender(); return true; }
+  if (e.key === "Enter" || e.key === "Tab") { if (ms.length) { e.preventDefault(); refPick(refState.index); return true; } }
+  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); refHide(); return true; }
   return false;
 }
 
@@ -1412,7 +1718,9 @@ function groupSessions() {
         chatId: c.id,
         id: c.id,
         file: channel,
-        name: c.id === MAIN_CHAT_ID ? (g.name || g.id) : `${g.name || g.id} · ${c.name}`,
+        // 子会话卡片已经嵌在所属群下，名称只留子会话名；群名另存用于搜索
+        name: c.id === MAIN_CHAT_ID ? (g.name || g.id) : (c.name || "新子会话"),
+        groupName: g.name || g.id,
         chatName: c.name,
         isMainChat: c.id === MAIN_CHAT_ID,
         preview: p.preview || (c.id === MAIN_CHAT_ID ? (g.description || "群聊 · 点击开始对话") : "新群聊 · 点击开始对话"),
@@ -1444,26 +1752,46 @@ function isAutoSession(s) {
   return s.origin === "auto";
 }
 
+/** 群聊 @ 唤醒产生的任务会话：是群聊的执行记录，不再作为员工独立会话重复出现 */
+function isGroupReplySession(s) {
+  return /^任务\s*·\s*群聊回应\s*·/.test(String(s?.name || ""));
+}
+/** 从首条 prompt「# 群聊发言：<群名>」反推归属群，兼容旧会话没有 adminGroupId 的情况 */
+function groupReplyGroupId(s) {
+  const m = String(s?.preview || "").match(/^#\s*群聊发言[：:]\s*([^\n]+)/m);
+  if (!m) return "";
+  const label = m[1].trim();
+  const g = groupsCache.find((x) => label === (x.name || x.id) || label.startsWith(`${x.name || x.id} `));
+  return g?.id || "";
+}
+
 function sessSessionsForEmp(emp) {
   // 自动任务单独一类：触发器定时任务、群聊唤醒、SOP 阶段派活都从这里看
   const sessions = sessionTaskTab === "auto"
     ? sessionsCache.filter(isAutoSession)
     : sessionsCache.filter((s) => !isAutoSession(s));
-  if (emp === "__all__") return sessionTaskTab === "auto" ? sessions : [...sessions, ...groupSessions()];
-  // 群归属的 Pi 会话不再重复出现在「我的会话」
-  if (emp === "__me__") return sessions.filter((s) => !s.employeeId && !s.groupId);
+  if (sessionTaskTab === "auto") {
+    if (emp === "__all__") return sessions;
+    if (emp === "__me__") return sessions.filter((s) => !s.employeeId && !s.groupId);
+    if (emp.startsWith("group:")) return [];
+    return sessions.filter((s) => s.employeeId === emp);
+  }
+  // 群聊回应只是执行记录，回复已经写在群里：会话列表（员工/群/全部）都不再重复列一行
+  const owned = sessions.filter((s) => !isGroupReplySession(s));
+  if (emp === "__all__") return [...owned, ...groupSessions()];
+  if (emp === "__me__") return owned.filter((s) => !s.employeeId && !s.groupId);
   if (emp.startsWith("group:")) {
-    if (sessionTaskTab === "auto") return [];
     const gid = emp.slice(6);
     // 该群所有群聊会话 + 手动新建的群归属 Pi 会话
-    return [...groupSessions().filter((s) => s.groupId === gid), ...sessions.filter((s) => s.groupId === gid)];
+    return [...groupSessions().filter((s) => s.groupId === gid), ...owned.filter((s) => s.groupId === gid)];
   }
-  return sessions.filter((s) => s.employeeId === emp);
+  return owned.filter((s) => s.employeeId === emp);
 }
 
 /** 会话类型 tab 的计数与选中态 */
 function renderSessionTaskTabs() {
-  const chatN = sessionsCache.filter((s) => !isAutoSession(s)).length + groupsCache.length;
+  // 与列表保持一致：群聊回应执行记录不计入「对话任务」
+  const chatN = sessionsCache.filter((s) => !isAutoSession(s) && !isGroupReplySession(s)).length + groupSessions().length;
   const autoN = sessionsCache.filter(isAutoSession).length;
   const $chat = $("#tabCountChat"), $auto = $("#tabCountAuto");
   if ($chat) $chat.textContent = chatN;
@@ -1505,13 +1833,17 @@ function filteredSessionsForEmp(emp) {
   const q = ($("#sessionSearch")?.value || "").toLowerCase().trim();
   const list = sessSessionsForEmp(emp);
   if (!q) return list;
-  return list.filter((s) => `${s.name} ${s.cwd || ""} ${s.employeeId || ""} ${s.id}`.toLowerCase().includes(q));
+  return list.filter((s) => `${s.name} ${s.groupName || ""} ${s.cwd || ""} ${s.employeeId || ""} ${s.id}`.toLowerCase().includes(q));
 }
 
-/** 会话归属键：群会话 > 员工会话 > 我的会话 */
+/** 会话归属键：群会话 > 群聊回应执行记录 > 员工会话 > 我的会话 */
 function sessionOwnerKey(s) {
   if (!s) return "";
   if (s.isGroup || s.groupId) return `group:${s.groupId}`;
+  if (isGroupReplySession(s)) {
+    const gid = groupReplyGroupId(s);
+    if (gid) return `group:${gid}`;
+  }
   if (s.employeeId) return s.employeeId;
   return "__me__";
 }
@@ -1707,6 +2039,7 @@ function toggleSessionMenu(evt, btn, file, id, name) {
   menu.dataset.name = name;
   menu.innerHTML = `
     <button class="sess-menu-item" data-act="chat">${icon("zap")}对话</button>
+    <button class="sess-menu-item" data-act="fork">${icon("git-branch")}分叉会话</button>
     <button class="sess-menu-item" data-act="export">${icon("download")}导出会话</button>
     <div class="sess-menu-divider"></div>
     <button class="sess-menu-item danger" data-act="delete">${icon("trash")}删除会话</button>`;
@@ -1717,6 +2050,7 @@ function toggleSessionMenu(evt, btn, file, id, name) {
     closeSessionMenu();
     const act = item.dataset.act;
     if (act === "chat") viewSession(menu.dataset.file, menu.dataset.name);
+    else if (act === "fork") forkSessionFromMenu(menu.dataset.file, menu.dataset.name);
     else if (act === "export") exportSession(menu.dataset.file);
     else if (act === "delete") deleteSession(menu.dataset.file, menu.dataset.id, menu.dataset.name);
   });
@@ -1868,6 +2202,19 @@ function chatSetModelDisplay(model) {
     const val = `${provider}|${modelId}`;
     if ([...sel.options].some((o) => o.value === val)) sel.value = val;
   }
+  chatSyncModelBadge();
+}
+
+/** 模型已在下拉框里显示时不再重复挂一个紫色徽标；只在「默认模型 / 模型不在配置列表」时补充提示 */
+function chatSyncModelBadge() {
+  const badge = $("#chatModelBadge");
+  if (!badge) return;
+  const txt = (badge.textContent || "").trim();
+  if (!txt || txt === "连接中…") { badge.classList.add("hidden"); return; }
+  const sel = $("#chatModelSelect");
+  const val = chatCurrentModel ? `${chatCurrentModel.provider}|${chatCurrentModel.modelId}` : "";
+  const matched = !!val && !!sel && [...sel.options].some((o) => o.value === val);
+  badge.classList.toggle("hidden", matched);
 }
 
 function chatScroll() {
@@ -1875,7 +2222,7 @@ function chatScroll() {
   if (box) box.scrollTop = box.scrollHeight;
 }
 
-function chatBubble(role, text, meta = "", rich = false, images = []) {
+function chatBubble(role, text, meta = "", rich = false, images = [], entryId = "") {
   const wrap = document.createElement("div");
   const box = $("#chatMessages");
   // 自动派发的任务卡首条消息标成「任务指令」，不要显示成「你/我」发的消息
@@ -1884,8 +2231,12 @@ function chatBubble(role, text, meta = "", rich = false, images = []) {
   wrap.className = `chat-msg ${role}${isTaskCard ? " task-card-msg" : ""}`;
   const label = isTaskCard ? "任务指令" : role === "user" ? "你" : (role === "tool" ? "工具" : chatAgentName);
   const avatar = isTaskCard ? "务" : role === "user" ? "我" : (role === "tool" ? "⚙" : (chatAgentName || "P").slice(0, 1).toUpperCase());
+  // 历史用户消息可从此处分叉出独立会话（任务指令不分叉）
+  const forkBtn = (role === "user" && !isTaskCard && entryId)
+    ? `<button class="chat-fork-btn" data-fork-entry="${esc(entryId)}" title="从这条消息分叉出新会话" aria-label="从此消息分叉"><svg class="icon"><use href="#i-git-branch"/></svg>分叉</button>` : "";
+  const extBtns = renderExtButtons(text, isTaskCard ? "task" : (role === "user" ? "user" : "assistant"));
   wrap.innerHTML = `<div class="chat-avatar ${role}">${esc(avatar)}</div>
-    <div class="chat-msg-body"><div class="chat-msg-head"><b>${esc(label)}</b>${meta ? `<span class="chat-msg-meta">${esc(meta)}</span>` : ""}</div>
+    <div class="chat-msg-body"><div class="chat-msg-head"><b>${esc(label)}</b>${meta ? `<span class="chat-msg-meta">${esc(meta)}</span>` : ""}${extBtns}${forkBtn}</div>
     <div class="chat-msg-text"></div></div>`;
   const el = wrap.querySelector(".chat-msg-text");
   if (rich) el.innerHTML = richMessage(text); else el.textContent = text;
@@ -2044,6 +2395,504 @@ function chatSetRunning(running) {
   chatSetStatus(running ? "busy" : "", running ? "生成中…" : "就绪");
 }
 
+/** 插队反馈：生成中再次发送会以 steer 排队，明确告诉用户消息不会丢、会在本轮结束后处理 */
+let chatSteerTimer = null;
+function chatShowSteerNotice() {
+  const el = $("#chatSteerNotice");
+  if (!el) return;
+  $("#chatSteerNoticeText").textContent = "已插队，本轮结束后优先处理";
+  el.classList.remove("hidden");
+  clearTimeout(chatSteerTimer);
+  // 兜底：即使没收到 run_start（如 steer 未被接受），也自动收起，避免长期占位
+  chatSteerTimer = setTimeout(chatHideSteerNotice, 12000);
+}
+function chatHideSteerNotice() {
+  clearTimeout(chatSteerTimer);
+  $("#chatSteerNotice")?.classList.add("hidden");
+}
+
+/** 真正执行分叉：确认 → 调后端截断复制 → 刷新列表 → 打开新会话。气泡按钮与列表菜单共用 */
+async function doFork(file, entryId, preview) {
+  if (!file || !entryId) return;
+  const ok = await appConfirm({
+    title: "从此消息分叉新会话",
+    message: `将以这条消息（${preview}…）为起点创建一个独立新会话。原会话及其后续消息保持不变，无需备份。`,
+    tone: "info",
+    icon: "git-branch",
+    okText: "创建分叉",
+    safe: false,
+  });
+  if (!ok) return;
+  try {
+    const name = `分叉 · ${preview.slice(0, 20)}`;
+    const d = await api("/api/session/fork", {
+      method: "POST",
+      body: JSON.stringify({ file, entryId, name }),
+    });
+    toast("已从该消息分叉出新会话", "ok");
+    await loadSessions();
+    await viewSession(d.file, name);
+  } catch (e) {
+    toast(`分叉失败：${e.message}`, "err");
+  }
+}
+
+/** 从指定历史消息分叉出新会话（气泡上的「分叉」按钮） */
+async function chatForkFrom(entryId, btn) {
+  if (!chatFile || !entryId) return;
+  const msgText = btn?.closest(".chat-msg")?.querySelector(".chat-msg-text")?.textContent?.trim() || "";
+  await doFork(chatFile, entryId, msgText.replace(/\s+/g, " ").slice(0, 40));
+}
+
+/** 从会话列表「…」菜单分叉：自动取最后一条可分叉的用户消息作为起点 */
+async function forkSessionFromMenu(file, name) {
+  if (!file) return;
+  try {
+    const d = await api(`/api/session?file=${encodeURIComponent(file)}`);
+    const users = (d.entries || []).filter((e) => e.role === "user" && e.id);
+    if (!users.length) { toast("该会话没有可分叉的用户消息", "err"); return; }
+    const last = users[users.length - 1];
+    const preview = String(last.text || name || "历史消息").replace(/\s+/g, " ").slice(0, 40);
+    await doFork(file, last.id, preview);
+  } catch (e) {
+    toast(`分叉失败：${e.message}`, "err");
+  }
+}
+// 历史消息上的「分叉」按钮：事件委托（气泡是动态生成的）
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest?.("[data-fork-entry]");
+  if (!btn) return;
+  e.stopPropagation();
+  chatForkFrom(btn.dataset.forkEntry, btn);
+});
+// 技能包 UI 扩展按钮：事件委托
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest?.("[data-ext-action]");
+  if (!btn) return;
+  e.stopPropagation();
+  handleMsgExtClick(btn);
+});
+
+/** 会话大纲：从已渲染的消息气泡生成可点击目录，定位到对应消息（纯前端，只读 DOM） */
+function chatToggleOutline(ev) {
+  const pop = $("#chatOutline");
+  if (!pop) return;
+  if (pop.classList.contains("hidden")) chatOpenOutline(); else chatCloseOutline();
+  ev?.stopPropagation?.();
+}
+function chatOpenOutline() {
+  const pop = $("#chatOutline");
+  const body = $("#chatOutlineBody");
+  if (!pop || !body) return;
+  const msgs = [...$$("#chatMessages .chat-msg")];
+  if (!msgs.length) {
+    body.innerHTML = `<div class="chat-outline-empty">当前会话还没有消息</div>`;
+  } else {
+    body.innerHTML = msgs.map((m, i) => {
+      const isUser = m.classList.contains("user");
+      const isTask = m.classList.contains("task-card-msg");
+      const text = (m.querySelector(".chat-msg-text")?.textContent || "").replace(/\s+/g, " ").trim();
+      const label = isTask ? "任务指令" : isUser ? "你" : (chatAgentName || "Pi");
+      const summary = text.slice(0, 60) || (isUser ? "（图片）" : "（生成中）");
+      return `<button class="chat-outline-item ${isUser ? "is-user" : "is-agent"}" data-outline-i="${i}" title="${esc(text.slice(0, 200))}">
+        <span class="chat-outline-idx">${i + 1}</span>
+        <span class="chat-outline-label">${esc(label)}</span>
+        <span class="chat-outline-summary">${esc(summary)}</span>
+      </button>`;
+    }).join("");
+    body.querySelectorAll("[data-outline-i]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.outlineI);
+        const target = msgs[idx];
+        if (target) {
+          target.scrollIntoView({ behavior: "smooth", block: "start" });
+          target.classList.add("outline-flash");
+          setTimeout(() => target.classList.remove("outline-flash"), 1200);
+        }
+        chatCloseOutline();
+      });
+    });
+  }
+  pop.classList.remove("hidden");
+  setTimeout(() => document.addEventListener("click", chatOutlineOutside, { once: true }), 0);
+}
+function chatCloseOutline() {
+  $("#chatOutline")?.classList.add("hidden");
+  document.removeEventListener("click", chatOutlineOutside);
+}
+function chatOutlineOutside(e) {
+  const pop = $("#chatOutline");
+  const btn = $("#chatOutlineBtn");
+  if (pop && !pop.contains(e.target) && btn && !btn.contains(e.target)) chatCloseOutline();
+  else setTimeout(() => document.addEventListener("click", chatOutlineOutside, { once: true }), 0);
+}
+
+// ---------- 工作区文件浏览（只读） ----------
+let chatFilesRel = ""; // 当前目录相对路径
+function chatToggleFiles(ev) {
+  const pop = $("#chatFiles");
+  if (!pop) return;
+  if (pop.classList.contains("hidden")) chatOpenFiles(); else chatCloseFiles();
+  ev?.stopPropagation?.();
+}
+function chatOpenFiles() {
+  if (!chatFile) { toast("请先打开一个会话", "warn"); return; }
+  chatCloseOutline(); // 与大纲互斥
+  const pop = $("#chatFiles");
+  chatFilesRel = "";
+  pop.classList.remove("hidden");
+  chatFilesLoadDir("");
+  $("#chatFilesView").innerHTML = `<div class="chat-files-empty">选择左侧文件预览</div>`;
+  setTimeout(() => document.addEventListener("click", chatFilesOutside, { once: true }), 0);
+}
+function chatCloseFiles() {
+  $("#chatFiles")?.classList.add("hidden");
+  document.removeEventListener("click", chatFilesOutside);
+}
+function chatFilesOutside(e) {
+  const pop = $("#chatFiles");
+  const btn = $("#chatFilesBtn");
+  if (pop && !pop.contains(e.target) && btn && !btn.contains(e.target)) chatCloseFiles();
+  else setTimeout(() => document.addEventListener("click", chatFilesOutside, { once: true }), 0);
+}
+async function chatFilesLoadDir(rel) {
+  chatFilesRel = rel || "";
+  const tree = $("#chatFilesTree");
+  const crumb = $("#chatFilesCrumb");
+  if (!tree) return;
+  tree.innerHTML = `<div class="chat-files-empty">加载中…</div>`;
+  try {
+    const q = new URLSearchParams({ file: chatFile, rel: chatFilesRel });
+    const d = await api(`/api/files/list?${q}`);
+    const parts = chatFilesRel.split("/").filter(Boolean);
+    crumb.innerHTML = `<button data-crumb="" title="根目录">工作区</button>` +
+      parts.map((p, i) => `<span>/</span><button data-crumb="${esc(parts.slice(0, i + 1).join("/"))}">${esc(p)}</button>`).join("");
+    crumb.querySelectorAll("[data-crumb]").forEach((b) => b.addEventListener("click", () => chatFilesLoadDir(b.dataset.crumb)));
+    if (!d.entries.length) {
+      tree.innerHTML = `<div class="chat-files-empty">（空目录）</div>`;
+      return;
+    }
+    tree.innerHTML = d.entries.map((e) => {
+      const ico = e.type === "dir" ? "i-folder" : "i-file";
+      const cls = e.type === "dir" ? "is-dir" : "is-file";
+      const size = e.type === "file" ? formatBytes(e.size) : "";
+      return `<button class="chat-files-item ${cls}" data-name="${esc(e.name)}" data-type="${e.type}" title="${esc(e.name)}">
+        <svg class="icon"><use href="#${ico}"/></svg><span class="cf-name">${esc(e.name)}</span><span class="cf-size">${esc(size)}</span>
+      </button>`;
+    }).join("");
+    tree.querySelectorAll("[data-name]").forEach((b) => b.addEventListener("click", () => {
+      const name = b.dataset.name;
+      const next = chatFilesRel ? `${chatFilesRel}/${name}` : name;
+      if (b.dataset.type === "dir") chatFilesLoadDir(next);
+      else chatFilesPreview(next, name);
+    }));
+  } catch (e) {
+    tree.innerHTML = `<div class="chat-files-empty err">${esc(e.message)}</div>`;
+  }
+}
+async function chatFilesPreview(rel, name) {
+  const view = $("#chatFilesView");
+  if (!view) return;
+  view.innerHTML = `<div class="chat-files-empty">读取中…</div>`;
+  $("#chatFilesTree")?.querySelectorAll(".chat-files-item").forEach((b) => b.classList.toggle("selected", b.dataset.name === name));
+  try {
+    const q = new URLSearchParams({ file: chatFile, rel });
+    const d = await api(`/api/files/read?${q}`);
+    if (d.kind === "binary") {
+      const src = `data:${d.mime};base64,${d.data}`;
+      view.innerHTML = `<div class="chat-files-preview-head"><span>${esc(name)}</span><span class="cf-size">${formatBytes(d.size)}</span></div>` +
+        (d.mime === "application/pdf"
+          ? `<object class="chat-files-pdf" data="${esc(src)}" type="application/pdf"></object>`
+          : `<img class="chat-files-img" src="${esc(src)}" alt="${esc(name)}">`);
+    } else {
+      const ext = (d.ext || "").replace(".", "");
+      const lang = esc(ext || "text");
+      view.innerHTML = `<div class="chat-files-preview-head"><span>${esc(name)}</span><span class="cf-actions"><button class="icon-btn" id="cfDiffBtn" title="查看 Git diff"><svg class="icon"><use href="#i-git-branch"/></svg></button><span class="cf-size">${formatBytes(d.size)}</span></span></div>
+        <pre class="chat-files-code"><code class="lang-${lang}">${esc(d.text)}</code></pre>`;
+      $("#cfDiffBtn")?.addEventListener("click", () => chatFilesShowDiff(rel, name));
+    }
+  } catch (e) {
+    view.innerHTML = `<div class="chat-files-empty err">${esc(e.message)}</div>`;
+  }
+}
+async function chatFilesShowDiff(rel, name) {
+  const view = $("#chatFilesView");
+  try {
+    const q = new URLSearchParams({ file: chatFile, rel });
+    const d = await api(`/api/files/diff?${q}`);
+    if (!d.hasDiff) { toast("该文件没有未提交的改动", "info"); return; }
+    view.innerHTML = `<div class="chat-files-preview-head"><span>${esc(name)} · Git diff</span><button class="icon-btn" id="cfBackBtn" title="返回文件内容"><svg class="icon"><use href="#i-arrow-right"/></svg></button></div>
+      <pre class="chat-files-code diff"><code>${esc(d.diff)}</code></pre>`;
+    $("#cfBackBtn")?.addEventListener("click", () => chatFilesPreview(rel, name));
+  } catch (e) { toast(e.message, "err"); }
+}
+function formatBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+// ---------- Pi 会话真实状态 + 扩展 UI（widget / status / title） ----------
+const chatWidgets = new Map(); // id -> lines[]
+const chatExtStatus = new Map(); // id -> text
+let chatLastState = {}; // 最近一次 get_state 的真实字段，供扩展状态变化时用
+/** 聊天头状态徽标：只显示 Pi RPC 真实提供的字段，不编造上下文占用 */
+function chatUpdateStateBadge(d) {
+  if (d && Object.keys(d).length) chatLastState = { ...chatLastState, ...d };
+  d = chatLastState;
+  const badge = $("#chatStateBadge");
+  if (!badge) return;
+  const parts = [];
+  if (d.isCompacting) parts.push(`<span class="csb-item compacting">压缩中…</span>`);
+  if (Number(d.pendingMessageCount) > 0) parts.push(`<span class="csb-item">排队 ${d.pendingMessageCount}</span>`);
+  if (Number(d.messageCount) > 0) parts.push(`<span class="csb-item dim">${d.messageCount} 条</span>`);
+  for (const [id, text] of chatExtStatus) { if (text) parts.push(`<span class="csb-item ext" title="${esc(id)}">${esc(text.slice(0, 40))}</span>`); }
+  if (parts.length) { badge.innerHTML = parts.join(""); badge.classList.remove("hidden"); }
+  else badge.classList.add("hidden");
+}
+/** Pi 扩展 setWidget：在输入区上方显示/更新/移除（lines 为空即移除） */
+function chatRenderWidgets() {
+  const box = $("#chatWidgets");
+  if (!box) return;
+  const rows = [];
+  for (const [id, lines] of chatWidgets) {
+    if (!Array.isArray(lines) || !lines.length) continue;
+    rows.push(`<div class="chat-widget" data-widget-id="${esc(id)}">${lines.map((l) => `<div>${esc(String(l))}</div>`).join("")}</div>`);
+  }
+  if (rows.length) { box.innerHTML = rows.join(""); box.classList.remove("hidden"); }
+  else { box.innerHTML = ""; box.classList.add("hidden"); }
+}
+function chatSetWidget(id, lines) {
+  if (!Array.isArray(lines) || !lines.length) chatWidgets.delete(id);
+  else chatWidgets.set(id, lines);
+  chatRenderWidgets();
+}
+function chatSetExtStatus(id, text) {
+  if (text) chatExtStatus.set(id, text); else chatExtStatus.delete(id);
+  chatUpdateStateBadge({}); // 用缓存的 state 刷新
+}
+function chatClearExtUI() {
+  chatWidgets.clear();
+  chatExtStatus.clear();
+  chatLastState = {};
+  chatRenderWidgets();
+  $("#chatStateBadge")?.classList.add("hidden");
+}
+
+// ---------- 技能包 UI 扩展点：为会话消息贡献按钮（声明式配置） ----------
+let uiExtensionsCache = [];
+async function loadUIExtensions() {
+  try {
+    const list = await api("/api/org/ui-extensions");
+    uiExtensionsCache = Array.isArray(list) ? list.filter((x) => x && x.enabled === true && Array.isArray(x.actions) && x.actions.length) : [];
+  } catch { uiExtensionsCache = []; }
+}
+/** 按消息正文与发送方匹配扩展点，返回可注入消息头的按钮 HTML */
+function renderExtButtons(text, scope) {
+  if (!uiExtensionsCache.length) return "";
+  const body = String(text || "");
+  const buttons = [];
+  for (const ext of uiExtensionsCache) {
+    if (ext.scope && ext.scope !== scope) continue;
+    if (ext.match) {
+      try { if (!new RegExp(ext.match).test(body)) continue; } catch { continue; }
+    }
+    for (const a of ext.actions) {
+      const action = a.action;
+      if (!["copy", "open", "send"].includes(action)) continue;
+      let value = String(a.value || "");
+      if (action === "open" && !/^https?:\/\//i.test(value)) continue; // 只放行 http(s)，杜绝 javascript:
+      buttons.push(`<button class="msg-ext-btn" data-ext-action="${esc(action)}" data-ext-value="${esc(value)}" data-ext-text="${esc(body.slice(0, 4000))}" title="${esc(a.label || action)}"><svg class="icon"><use href="#i-${esc(a.icon || "zap")}"/></svg>${esc(a.label || action)}</button>`);
+    }
+  }
+  return buttons.join("");
+}
+async function handleMsgExtClick(btn) {
+  const action = btn.dataset.extAction;
+  const value = btn.dataset.extValue || "";
+  if (action === "copy") {
+    const text = btn.dataset.extText || value;
+    try { await navigator.clipboard.writeText(text); toast("已复制", "ok"); }
+    catch { toast("复制失败：浏览器未授权剪贴板", "err"); }
+  } else if (action === "open") {
+    window.open(value, "_blank", "noopener");
+  } else if (action === "send") {
+    if (!chatFile) { toast("请先打开一个会话", "warn"); return; }
+    const input = $("#chatInput");
+    if (input) { input.value = value; input.focus(); toast("已填入输入框，确认后发送", "info"); }
+  }
+}
+
+// ---------- Pi 扩展交互卡片（confirm / select / input / editor） ----------
+const UI_METHOD_LABEL = { confirm: "需要确认", select: "请选择", input: "需要输入", editor: "编辑文本" };
+/** 交互卡片正文：会话中心与群聊共用，保证两处的按钮与字段完全一致 */
+function uiCardBodyHtml(d) {
+  const method = d.method || "confirm";
+  const id = String(d.id || "");
+  if (method === "confirm") {
+    return `<p class="ui-card-msg">${esc(d.message || d.title || "请确认操作")}</p>
+      <div class="ui-card-actions">
+        <button class="ui-card-btn primary" data-ui-answer="confirm" data-ui-id="${esc(id)}">确认</button>
+        <button class="ui-card-btn" data-ui-answer="cancel" data-ui-id="${esc(id)}">取消</button>
+      </div>`;
+  }
+  if (method === "select") {
+    const opts = Array.isArray(d.options) ? d.options : [];
+    return `<p class="ui-card-msg">${esc(d.title || "请选择一个选项")}</p>
+      <div class="ui-card-options">${opts.map((o, i) => `<button class="ui-card-option" data-ui-answer="value" data-ui-value="${esc(o)}" data-ui-id="${esc(id)}"><span class="ui-card-optidx">${i + 1}</span>${esc(o)}</button>`).join("")}</div>`;
+  }
+  if (method === "input") {
+    return `<p class="ui-card-msg">${esc(d.title || "请输入内容")}</p>
+      <div class="ui-card-input-row"><input class="ui-card-input" data-ui-input="${esc(id)}" placeholder="${esc(d.placeholder || "输入…")}" value="${esc(d.prefill || "")}"><button class="ui-card-btn primary" data-ui-answer="input" data-ui-id="${esc(id)}">提交</button></div>`;
+  }
+  if (method === "editor") {
+    return `<p class="ui-card-msg">${esc(d.title || "编辑文本")}</p>
+      <textarea class="ui-card-textarea" data-ui-input="${esc(id)}" rows="5">${esc(d.prefill || "")}</textarea>
+      <div class="ui-card-actions"><button class="ui-card-btn primary" data-ui-answer="input" data-ui-id="${esc(id)}">提交</button></div>`;
+  }
+  return "";
+}
+/** 服务端 ui_resolved 的权威文案：区分主动应答与超时，两处通道共用 */
+function uiResolvedLabel(d) {
+  return d.byTimeout ? "已超时" : d.cancelled ? "已取消" : d.confirmed === true ? "已确认" : d.confirmed === false ? "已拒绝" : "已提交";
+}
+function chatRenderUICard(d) {
+  const box = $("#chatMessages");
+  if (!box) return;
+  const method = d.method || "confirm";
+  const id = String(d.id || "");
+  const body = uiCardBodyHtml(d);
+  const wrap = document.createElement("div");
+  wrap.className = "ui-card";
+  wrap.id = `ui-card-${CSS.escape(id)}`;
+  wrap.dataset.uiId = id;
+  wrap.innerHTML = `<div class="ui-card-head"><svg class="icon"><use href="#i-command"/></svg><b>${esc(UI_METHOD_LABEL[method] || "交互请求")}</b><span class="ui-card-wait">等待回应…</span></div>${body}`;
+  box.appendChild(wrap);
+  wrap.querySelectorAll("[data-ui-answer]").forEach((btn) => btn.addEventListener("click", () => {
+    const answer = btn.dataset.uiAnswer;
+    if (answer === "confirm") chatAnswerUI(id, { confirmed: true }, wrap);
+    else if (answer === "cancel") chatAnswerUI(id, { cancelled: true }, wrap);
+    else if (answer === "value") chatAnswerUI(id, { value: btn.dataset.uiValue }, wrap);
+    else if (answer === "input") {
+      const inp = wrap.querySelector(`[data-ui-input="${CSS.escape(id)}"]`);
+      chatAnswerUI(id, { value: inp ? inp.value : "" }, wrap);
+    }
+  }));
+  if (method === "input") {
+    const inp = wrap.querySelector(`[data-ui-input="${CSS.escape(id)}"]`);
+    inp?.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); chatAnswerUI(id, { value: inp.value }, wrap); } });
+    inp?.focus();
+  }
+  chatScroll();
+}
+function chatMarkUICard(id, label) {
+  const wrap = document.getElementById(`ui-card-${CSS.escape(String(id))}`);
+  if (!wrap) return;
+  wrap.classList.add("answered");
+  const head = wrap.querySelector(".ui-card-wait");
+  if (head) { head.textContent = label; head.className = "ui-card-wait done"; }
+  wrap.querySelectorAll("button,input,textarea").forEach((el) => { el.disabled = true; });
+}
+async function chatAnswerUI(id, payload, wrap) {
+  if (!chatFile) return;
+  try {
+    await api("/api/chat/ui-response", { method: "POST", body: JSON.stringify({ file: chatFile, id, ...payload }) });
+    // 乐观更新一条；随后 SSE 的 ui_resolved 会用服务端权威文案覆盖（含超时区分）
+    const label = payload.cancelled ? "已取消" : payload.confirmed === true ? "已确认" : payload.confirmed === false ? "已拒绝" : "已提交";
+    chatMarkUICard(id, label);
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+function chatResolveUICard(d) {
+  // 服务端权威：区分主动应答 / 超时。SSE 后到会覆盖乐观更新，避免正常应答被误标「已超时」
+  chatMarkUICard(d.id, uiResolvedLabel(d));
+}
+function chatClearUICards() {
+  $$("#chatMessages .ui-card").forEach((el) => el.remove());
+}
+
+// ---------- 群聊内的 Pi 交互卡片（组织 SSE 通道） ----------
+// 群聊任务复用 getChatSession，但面板不订阅 chatES；后端把 ui_request 转发成
+// group_ui_request 组织事件，这里就地渲染并应答，避免 Pi 的确认请求只能等超时。
+const GC_UI_CARD_ID = (id) => `gc-ui-card-${CSS.escape(String(id))}`;
+function gcRenderUICard(d) {
+  const box = $("#gcMessages");
+  if (!box || !d?.id) return;
+  const id = String(d.id);
+  if (document.getElementById(GC_UI_CARD_ID(id))) return;
+  box.querySelector(".gc-welcome")?.remove();
+  const who = empById(d.assignee)?.name || d.assignee || "任务";
+  const holder = document.createElement("div");
+  holder.className = "gc-ui-card-wrap";
+  holder.innerHTML = `<div class="gc-ui-card-from">${esc(who)} · 等待你的回应</div>`;
+  const wrap = document.createElement("div");
+  wrap.className = "ui-card";
+  wrap.id = GC_UI_CARD_ID(id);
+  wrap.dataset.uiId = id;
+  wrap.innerHTML = `<div class="ui-card-head"><svg class="icon"><use href="#i-command"/></svg><b>${esc(UI_METHOD_LABEL[d.method] || "交互请求")}</b><span class="ui-card-wait">等待回应…</span></div>${uiCardBodyHtml(d)}`;
+  holder.appendChild(wrap);
+  box.appendChild(holder);
+  const answer = (payload) => gcAnswerUI(d.sessionFile, id, payload);
+  wrap.querySelectorAll("[data-ui-answer]").forEach((btn) => btn.addEventListener("click", () => {
+    const a = btn.dataset.uiAnswer;
+    if (a === "confirm") answer({ confirmed: true });
+    else if (a === "cancel") answer({ cancelled: true });
+    else if (a === "value") answer({ value: btn.dataset.uiValue });
+    else if (a === "input") answer({ value: wrap.querySelector(`[data-ui-input="${CSS.escape(id)}"]`)?.value || "" });
+  }));
+  if (d.method === "input") {
+    const inp = wrap.querySelector(`[data-ui-input="${CSS.escape(id)}"]`);
+    inp?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); answer({ value: inp.value }); }
+    });
+    inp?.focus();
+  }
+  gcScroll();
+}
+function gcMarkUICard(id, label) {
+  const wrap = document.getElementById(GC_UI_CARD_ID(id));
+  if (!wrap) return;
+  wrap.classList.add("answered");
+  const head = wrap.querySelector(".ui-card-wait");
+  if (head) { head.textContent = label; head.className = "ui-card-wait done"; }
+  wrap.querySelectorAll("button,input,textarea").forEach((el) => { el.disabled = true; });
+}
+async function gcAnswerUI(file, id, payload) {
+  if (!file) { toast("会话已断开，无法回应", "err"); return; }
+  try {
+    await api("/api/chat/ui-response", { method: "POST", body: JSON.stringify({ file, id, ...payload }) });
+    const label = payload.cancelled ? "已取消" : payload.confirmed === true ? "已确认" : payload.confirmed === false ? "已拒绝" : "已提交";
+    gcMarkUICard(id, label);
+  } catch (e) {
+    toast(e.message, "err");
+  }
+}
+/** 打开群聊时恢复仍挂起的卡片：后端按 groupId+chatId 聚合，不会串到其他群聊 */
+async function gcLoadPendingUICards() {
+  const gid = gcState.groupId, cid = gcState.chatId;
+  if (!gid) return;
+  try {
+    const list = await api(`/api/chat/ui-pending?groupId=${encodeURIComponent(gid)}&chatId=${encodeURIComponent(cid)}`);
+    if (gcState.groupId !== gid || gcState.chatId !== cid) return; // 已切换群聊，丢弃过期结果
+    (Array.isArray(list) ? list : []).forEach((d) => {
+      if (!document.getElementById(GC_UI_CARD_ID(d.id))) gcRenderUICard(d);
+    });
+  } catch {}
+}
+
+/** 聊天头本轮用量徽标：数据来自 message_end 的真实 usage，明确标注「本轮」 */
+function chatUpdateUsageBadge() {
+  const badge = $("#chatUsageBadge");
+  if (!badge) return;
+  if (!chatRunUsage) { badge.classList.add("hidden"); return; }
+  const info = usageInfo(chatRunUsage, adminFx, chatRunCostCny, [...chatRunCostLabels].join("、"));
+  if (!info) { badge.classList.add("hidden"); return; }
+  badge.textContent = `本轮 ${info.short}`;
+  badge.classList.remove("hidden");
+}
+
 /** Pi 的锁文件删除被运行环境拦截时的可操作提示（沙箱/安全软件场景） */
 function chatShowLockError() {
   chatSetRunning(false);
@@ -2075,9 +2924,12 @@ async function viewSession(file, name) {
     chatScroll();
     return;
   }
-  // 切换会话时清掉上一条会话未发送的图片，避免发错对象
+  // 切换会话时清掉上一条会话未发送的图片与引用，避免发错对象
   chatPendingImages = [];
   chatRenderAttachPreview();
+  chatRefs = [];
+  renderChatRefs();
+  refHide();
 
   // 高亮选中的会话卡片；显示聊天栏、隐藏空状态
   $$(".sess-conv-item").forEach((el) => el.classList.toggle("active", el.dataset.file === file));
@@ -2111,10 +2963,15 @@ async function viewSession(file, name) {
   renderChatTitle();
   $("#chatMessages").innerHTML = `<div class="chat-welcome"><svg class="icon" style="width:30px;height:30px"><use href="#i-sparkle"/></svg><p>正在连接 Pi…</p></div>`;
   $("#chatModelBadge").textContent = "连接中…";
-  $("#chatHint").textContent = "";
+  $("#chatModelBadge")?.classList.add("hidden");
   chatRunUsage = null;
   chatRunCostCny = 0;
   chatRunCostLabels = new Set();
+  $("#chatUsageBadge")?.classList.add("hidden");
+  chatHideSteerNotice();
+  chatCloseOutline();
+  chatCloseFiles();
+  chatClearExtUI();
   chatSetStatus("", "连接中");
 
   try {
@@ -2146,7 +3003,7 @@ async function viewSession(file, name) {
         chatHistoryCount++;
         if (e.role === "user") {
           flushProcess();
-          chatBubble("user", e.text, "", false, e.images || []);
+          chatBubble("user", e.text, "", false, e.images || [], e.id || "");
           continue;
         }
         if (e.role === "toolResult") {
@@ -2174,7 +3031,7 @@ async function viewSession(file, name) {
     chatES.addEventListener("hello", (ev) => {
       const d = JSON.parse(ev.data);
       if (d.model) chatSetModelDisplay(d.model);
-      else $("#chatModelBadge").textContent = "默认模型";
+      else { $("#chatModelBadge").textContent = "默认模型"; chatSyncModelBadge(); }
       const introModel = $("#chatMessages .chat-intro-model");
       if (introModel) introModel.textContent = $("#chatModelBadge").textContent;
       chatSetStatus("ok", "已连接");
@@ -2183,6 +3040,7 @@ async function viewSession(file, name) {
       const d = JSON.parse(ev.data);
       if (d.model) chatSetModelDisplay(d.model);
       if (typeof d.isStreaming === "boolean") chatSetRunning(d.isStreaming);
+      chatUpdateStateBadge(d);
     });
     chatES.addEventListener("user_echo", (ev) => {
       const d = JSON.parse(ev.data);
@@ -2190,6 +3048,7 @@ async function viewSession(file, name) {
       chatBubble("user", d.text, "", false, d.images || []);
     });
     chatES.addEventListener("run_start", () => {
+      chatHideSteerNotice(); // 新一轮已开始，插队消息正在被处理
       chatStreamText = "";
       chatStreamEl = null;
       // Pi 一次提问内会连续产生多条 assistant 消息（每轮工具调用后重新推理），
@@ -2198,7 +3057,6 @@ async function viewSession(file, name) {
       chatRunUsage = null;
       chatRunCostCny = 0;
       chatRunCostLabels = new Set();
-      $("#chatHint").textContent = "";
       chatSetRunning(true);
     });
     chatES.addEventListener("delta", (ev) => {
@@ -2232,6 +3090,36 @@ async function viewSession(file, name) {
       }
       chatRenderRunTools();
     });
+    chatES.addEventListener("ui_request", (ev) => {
+      try { chatRenderUICard(JSON.parse(ev.data)); } catch {}
+    });
+    chatES.addEventListener("ui_resolved", (ev) => {
+      try { chatResolveUICard(JSON.parse(ev.data)); } catch {}
+    });
+    chatES.addEventListener("ui_notice", (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (d.method === "notify" && d.message) {
+          toast(d.message, d.notifyType === "error" ? "err" : d.notifyType === "warning" ? "warn" : "info");
+        } else if (d.method === "setWidget") {
+          chatSetWidget(d.id, Array.isArray(d.widgetLines) ? d.widgetLines : []);
+        } else if (d.method === "setStatus") {
+          chatSetExtStatus(d.id, d.statusText || "");
+        } else if (d.method === "setTitle" && d.title) {
+          const t = $("#sessionDetailTitle");
+          if (t) { t.textContent = d.title; t.title = d.title; }
+        }
+      } catch {}
+    });
+    // 刷新/重连后恢复挂起的交互卡片：后端 ctx 里还留着未应答的请求
+    chatES.addEventListener("open", async () => {
+      try {
+        const pending = await api(`/api/chat/ui-pending?file=${encodeURIComponent(file)}`);
+        for (const p of (pending || [])) {
+          if (!document.getElementById(`ui-card-${CSS.escape(String(p.id))}`)) chatRenderUICard(p);
+        }
+      } catch {}
+    });
     chatES.addEventListener("message_end", (ev) => {
       const d = JSON.parse(ev.data);
       if (d.text && chatStreamEl) {
@@ -2245,8 +3133,8 @@ async function viewSession(file, name) {
         chatRunUsage = mergeUsages(chatRunUsage, d.usage);
         chatRunCostCny += Number(d.cost?.cny) || 0;
         if (d.cost?.label) chatRunCostLabels.add(d.cost.label);
-        const info = usageInfo(chatRunUsage, d.fx, chatRunCostCny, [...chatRunCostLabels].join("、"));
-        if (info) $("#chatHint").textContent = `${info.long} · 本轮累计`;
+        // 本轮用量只显示在顶部徽标，不再写底部长文本（与徽标重复且撑高输入区导致闪动）
+        chatUpdateUsageBadge();
       }
       chatStreamEl = null;
       chatStreamText = "";
@@ -2321,6 +3209,7 @@ async function fillChatModels() {
     const val = `${chatCurrentModel.provider}|${chatCurrentModel.modelId}`;
     if ([...sel.options].some((o) => o.value === val)) sel.value = val;
   }
+  chatSyncModelBadge(); // 下拉异步填充完成后再判一次是否还需要额外的模型徽标
 }
 
 async function chatChangeModel() {
@@ -2397,22 +3286,33 @@ async function chatSend() {
   input.value = "";
   chatPendingImages = [];
   chatRenderAttachPreview();
-  $("#chatHint").textContent = "";
   try {
+    // # 引用：把引用会话列表交给后端注入历史参考；输入框里的 [#引用:xx] 标签从正文剥离
+    const refsSnapshot = chatRefs.slice();
+    const referenceFiles = refsSnapshot.map((r) => r.file);
+    const cleanMessage = message.replace(/\s*\[#引用:[^\]]*\]\s*/g, " ").trim() || message;
     await api("/api/chat/send", {
       method: "POST",
-      body: JSON.stringify({ unlocked: true, file: chatFile, message, images, ...(chatStreaming ? { streamingBehavior: "steer" } : {}) }),
+      body: JSON.stringify({ unlocked: true, file: chatFile, message: cleanMessage, images, ...(referenceFiles.length ? { referenceFiles } : {}), ...(chatStreaming ? { streamingBehavior: "steer" } : {}) }),
     });
+    chatRefs = [];
+    renderChatRefs();
+    refHide();
+    // 生成中再次发送 = steer 排队：明确反馈消息已收下，本轮结束后优先处理
+    if (chatStreaming) chatShowSteerNotice();
     // 新一轮提问：清空上一轮的工具记录（已渲染的折叠条保留），避免步骤跨轮累积
     chatResetRunTools();
+    $("#chatUsageBadge")?.classList.add("hidden");
     chatSetRunning(true);
   } catch (e) {
     toast(e.message, "err");
     input.value = message; // 恢复文字；图片不恢复，避免误重发
+    if (refsSnapshot.length) { chatRefs = refsSnapshot; renderChatRefs(); } // 引用不因发送失败丢失
   }
 }
 
 function chatInputKeydown(e) {
+  if (refKeydown(e)) return;
   if (mentionKeydown(e)) return;
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); chatSend(); }
 }
@@ -2524,7 +3424,9 @@ let chatSessionName = "";
 function renderChatTitle() {
   const h = $("#sessionDetailTitle");
   if (!h) return;
-  h.textContent = sessionDisplayLabel(chatSessionName || (chatFile ? chatFile.split("/").pop() : ""));
+  const label = sessionDisplayLabel(chatSessionName || (chatFile ? chatFile.split("/").pop() : ""));
+  h.textContent = label;
+  h.title = label; // 标题限长省略，悬停显示全名
   $("#chatRenameBtn")?.classList.remove("hidden");
 }
 function startChatRename() {
@@ -2747,7 +3649,21 @@ async function testAllModels() {
 
 // ---------- 新增模型弹窗 ----------
 let providerCatalog = [];
+// 「模型与认证」里真正配置过的模型：员工/团队/会话的选择下拉统一用这份，
+// 不用全量 providerCatalog，避免出现一堆没配密钥、选了也跑不起来的选项。
+let configuredModels = { providers: [], total: 0, defaultProvider: "", defaultModel: "" };
 let modelManualMode = false;
+
+async function ensureConfiguredModels(force = false) {
+  if (force || !configuredModels.providers.length) {
+    try { configuredModels = await api("/api/models/configured"); }
+    catch { configuredModels = { providers: [], total: 0, defaultProvider: "", defaultModel: "" }; }
+  }
+  return configuredModels;
+}
+function getConfiguredProvider(id) {
+  return (configuredModels.providers || []).find((p) => p.id === id);
+}
 
 async function ensureBuiltinProviders() {
   if (!builtinProviders.length) {
@@ -2957,7 +3873,7 @@ async function loadOrgOverview() {
     renderOrgStats(orgData.stats);
     renderOrgChart(orgData);
     renderMiniLists(orgData);
-    fillOrgSelects(orgData);
+    await fillOrgSelects(orgData);
     await loadSkillBundles();
   } catch (e) { toast(e.message, "err"); }
 }
@@ -3164,7 +4080,8 @@ function renderMiniLists(data) {
     </div>`).join("");
 }
 
-function fillOrgSelects(data) {
+async function fillOrgSelects(data) {
+  await ensureConfiguredModels();
   const roleSel = $("#em-role");
   if (roleSel) {
     const cur = roleSel.value;
@@ -3189,11 +4106,11 @@ function fillOrgSelects(data) {
   if (provSel) {
     const cur = provSel.value;
     const groups = { cn: [], global: [], custom: [] };
-    providerCatalog.forEach((p) => groups[p.region === "cn" ? "cn" : p.region === "custom" ? "custom" : "global"].push(p));
+    (configuredModels.providers || []).forEach((p) => groups[p.region === "cn" ? "cn" : p.region === "custom" ? "custom" : "global"].push(p));
     const opts = (list) => list.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}（${esc(p.id)}）</option>`).join("");
-    provSel.innerHTML = '<option value="">不指定（跟随 Pi 默认）</option>' +
-      `<optgroup label="国内 Provider">${opts(groups.cn)}</optgroup>` +
-      `<optgroup label="国外 / 国际 Provider">${opts(groups.global)}</optgroup>` +
+    provSel.innerHTML = '<option value="">不指定（跟随系统默认）</option>' +
+      (groups.cn.length ? `<optgroup label="国内 Provider">${opts(groups.cn)}</optgroup>` : "") +
+      (groups.global.length ? `<optgroup label="国外 / 国际 Provider">${opts(groups.global)}</optgroup>` : "") +
       (groups.custom.length ? `<optgroup label="自定义 Provider">${opts(groups.custom)}</optgroup>` : "");
     if (cur) provSel.value = cur;
   }
@@ -3206,7 +4123,7 @@ async function loadEmployees() {
     employeesCache = orgData.employees;
     renderEmployeeFilters();
     renderEmployees();
-    fillOrgSelects(orgData);
+    await fillOrgSelects(orgData);
   } catch (e) { toast(e.message, "err"); }
 }
 
@@ -3362,10 +4279,10 @@ async function submitEmployeeChat() {
 
 async function openEmployeeModal(id = "") {
   if (!unlocked) { toast("请先在左下角解锁编辑", "err"); return; }
-  await ensureProviderCatalog();
+  await ensureConfiguredModels();
   if (!orgData) orgData = await api("/api/org/overview");
   editingEmployeeId = id;
-  fillOrgSelects(orgData);
+  await fillOrgSelects(orgData);
   const e = id ? orgData.employees.find((x) => x.id === id) : null;
   if (id && !e) { toast("员工不存在", "err"); return; }
   $("#employeeModalTitle").textContent = e ? `编辑员工 · ${e.name}` : "新增员工";
@@ -3394,10 +4311,14 @@ function fillEmployeeForm(e, isClone = false) {
   $("#em-department").value = e.department || "";
   $("#em-reportsTo").value = isClone ? (e.reportsTo || "") : (e.reportsTo || "");
   const p = e.model?.provider || "";
+  // 半配置（有模型 ID 没 Provider）视为未指定：不显示孤立 ID，统一回落系统默认
+  const mid = p ? (e.model?.id || "") : "";
   $("#em-provider").value = p;
   onOrgProviderChange();
-  $("#em-modelId").value = e.model?.id || "";
-  $("#em-modelSelect").value = e.model?.id || "";
+  ensureLegacyModelOption(p, mid);
+  // 回填后按模型下拉的实际选中项定状态：选中具体模型→锁定；空值(手动填/旧配置)→可编辑
+  if (p && mid && $("#em-modelSelect").value) syncEmModelId("locked", mid);
+  else if (p) syncEmModelId("manual", mid);
   $("#em-skills").value = (e.skills || []).join(", ");
   $("#em-filesystem").value = e.permissions?.filesystem || role?.permissions?.filesystem || "read-only";
   $("#em-commands").value = e.permissions?.commands || role?.permissions?.commands || "deny";
@@ -3410,22 +4331,70 @@ function fillEmployeeForm(e, isClone = false) {
 
 function closeEmployeeModal() { $("#employeeModal").classList.add("hidden"); }
 
+/** 模型 ID 输入框的唯一状态源：locked 由上方下拉决定、只读；manual 才允许手填 */
+function syncEmModelId(mode, value = "") {
+  const inp = $("#em-modelId"), hint = $("#em-modelIdHint");
+  if (!inp) return;
+  if (mode === "locked") {
+    inp.value = value || "";
+    inp.readOnly = true;
+    inp.classList.add("locked");
+    inp.placeholder = "由上方模型选择自动填入";
+    if (hint) hint.textContent = "已选具体模型，ID 自动锁定；选「手动填模型 ID」可编辑";
+  } else if (mode === "manual") {
+    inp.readOnly = false;
+    inp.classList.remove("locked");
+    inp.placeholder = "手动填写模型 ID";
+    if (hint) hint.textContent = "手动填写模式，可直接输入模型 ID";
+  } else { // none：Provider 不指定
+    inp.value = "";
+    inp.readOnly = true;
+    inp.classList.add("locked");
+    inp.placeholder = "跟随系统默认";
+    if (hint) hint.textContent = "Provider 不指定，模型 ID 自动清空";
+  }
+}
+
 function onOrgProviderChange() {
   const id = $("#em-provider").value;
   const sel = $("#em-modelSelect");
   if (!sel) return;
-  if (!id) { sel.innerHTML = '<option value="">先选 Provider</option>'; return; }
-  const p = getProviderById(id);
-  if (!p) { sel.innerHTML = '<option value="">该 Provider 暂无可选模型，请手动填 ID</option>'; return; }
-  const models = p.models || [];
-  sel.innerHTML = '<option value="">— 不自动选择，手动填模型 ID —</option>' +
+  if (!id) {
+    // Provider 不指定：模型下拉只剩「不指定」一项，模型 ID 自动清空并锁定
+    sel.innerHTML = '<option value="">不指定（跟随系统默认）</option>';
+    syncEmModelId("none");
+    return;
+  }
+  // 只列「模型与认证」里配置过的模型，和会话/团队下拉保持一致
+  const p = getConfiguredProvider(id);
+  const models = p?.models || [];
+  sel.innerHTML = '<option value="">— 手动填模型 ID —</option>' +
     models.map((m) => `<option value="${esc(m.id)}">${esc(m.name || m.id)} — ${esc(m.id)}</option>`).join("") +
-    (models.length ? "" : '<option value="">该 Provider 暂无可选模型，请手动填 ID</option>');
+    (models.length ? "" : '<option value="">该 Provider 未在「模型与认证」中配置模型，请手动填 ID</option>');
+  // 切换 Provider 默认回到「手动填」，清空上一 Provider 残留的孤立 ID
+  syncEmModelId("manual", "");
 }
 
 function onOrgModelSelect() {
   const id = $("#em-modelSelect").value;
-  if (id) $("#em-modelId").value = id;
+  // 选中具体模型 → ID 自动锁定为该模型；选「手动填模型 ID」(空值) → 解锁可编辑
+  if (id) syncEmModelId("locked", id);
+  else syncEmModelId("manual", $("#em-modelId").value || "");
+}
+
+/** 编辑老员工时，若其模型已不在「模型与认证」配置里，补一个兼容项，避免保存时静默清空 */
+function ensureLegacyModelOption(provider, modelId) {
+  if (!provider || !modelId) return;
+  const provSel = $("#em-provider"), modelSel = $("#em-modelSelect");
+  if (provSel && ![...provSel.options].some((o) => o.value === provider)) {
+    provSel.insertAdjacentHTML("beforeend", `<option value="${esc(provider)}">${esc(provider)}（旧配置，未在模型与认证中）</option>`);
+    provSel.value = provider;
+    onOrgProviderChange();
+  }
+  if (modelSel && ![...modelSel.options].some((o) => o.value === modelId)) {
+    modelSel.insertAdjacentHTML("beforeend", `<option value="${esc(modelId)}">${esc(modelId)}（旧配置）</option>`);
+  }
+  modelSel.value = modelId;
 }
 
 async function cloneEmployee(id) {
@@ -3436,14 +4405,20 @@ async function cloneEmployee(id) {
 
 async function submitEmployee() {
   if (!unlocked) { toast("请先在左下角解锁编辑", "err"); return; }
+  let modelProvider = $("#em-provider").value;
+  let modelId = $("#em-modelId").value.trim();
+  // 选了 Provider 但模型框空着：沿用下拉选中的模型，不静默丢掉
+  if (modelProvider && !modelId) modelId = $("#em-modelSelect").value || "";
+  // 二者只缺一个时清空成明确的「不指定」，绝不留「有 ID 无 Provider」的半配置
+  if (!!modelProvider !== !!modelId) { modelProvider = ""; modelId = ""; }
   const payload = {
     id: $("#em-id").value.trim(),
     name: $("#em-name").value.trim(),
     role: $("#em-role").value,
     department: $("#em-department").value,
     reportsTo: $("#em-reportsTo").value,
-    modelProvider: $("#em-provider").value,
-    modelId: $("#em-modelId").value.trim(),
+    modelProvider,
+    modelId,
     skills: $("#em-skills").value.split(",").map((s) => s.trim()).filter(Boolean),
     permissions: {
       filesystem: $("#em-filesystem").value,
@@ -3743,20 +4718,45 @@ function connectOrgEvents() {
       // 用量入账：作为刷新信号，重拉统计并重绘金额（左栏入口 + 会话卡片）
       if (e.type === "employee_usage") scheduleUsageRefresh();
       if (d.type === "task_done" || d.type === "task_failed") toast(d.note || "任务有更新", d.type === "task_done" ? "ok" : "err");
+      // 群聊执行状态条：任务进入终态就收尾（doing 由 task_stream_start 启动）
+      if (d.taskId && ["done", "review", "blocked", "cancelled", "timeout", "failed", "aborted"].includes(d.status))
+        gcRunFinish(d.taskId, !["failed", "aborted", "timeout", "blocked"].includes(d.status));
       // 浮动消息中心：收集任务事件（完成/失败/待确认/审批）
       try { mcCollectEvent(e.type || d.type, d); } catch {}
     };
     ["task_created","task_assigned","task_status","task_done","task_failed","handoff","trigger_fired","approval","message","employee_usage","chat_run_state"].forEach((ev) => orgES.addEventListener(ev, relabel));
+    // 群聊任务的 Pi 交互请求：只投递到当前打开的群聊会话，避免串群
+    orgES.addEventListener("group_ui_request", (e) => {
+      try { const d = JSON.parse(e.data || "{}"); if (gcIsCurrentChat(d)) gcRenderUICard(d); } catch {}
+    });
+    orgES.addEventListener("group_ui_resolved", (e) => {
+      try {
+        const d = JSON.parse(e.data || "{}");
+        if (gcIsCurrentChat(d)) gcMarkUICard(d.id, uiResolvedLabel(d));
+      } catch {}
+    });
+    // 非群聊任务的 Pi 交互请求：进消息中心提醒，点进去直达执行会话就地应答
+    ["task_ui_request", "task_ui_resolved"].forEach((ev) => orgES.addEventListener(ev, (e) => {
+      try { mcCollectTaskUI(ev, JSON.parse(e.data || "{}")); } catch {}
+    }));
     // 群聊@唤醒的实时进度：开始回应 / 流式文本 / 失败兜底。
     // 任务跑完时由 group_message(group_reply) 把占位气泡替换为正式回应。
     orgES.addEventListener("task_stream_start", (e) => {
       try {
         const d = JSON.parse(e.data || "{}");
+        gcRunStart(d); // 状态条记录所有群的执行，渲染时按当前群聊过滤
         if (!gcIsCurrentChat(d)) return;
         const emp = empById(d.assignee);
         gcStartStreamReply(d.taskId, emp?.name || d.assignee, d.replyTo || "");
       } catch {}
     });
+    // 执行状态条：工具调用计数 + 终态收尾
+    orgES.addEventListener("task_tool", (e) => {
+      try { const d = JSON.parse(e.data || "{}"); if (d.phase === "start") gcRunTool(d); } catch {}
+    });
+    ["task_done", "task_failed"].forEach((ev) => orgES.addEventListener(ev, (e) => {
+      try { const d = JSON.parse(e.data || "{}"); if (d.taskId) gcRunFinish(d.taskId, ev === "task_done"); } catch {}
+    }));
     orgES.addEventListener("task_delta", (e) => {
       try {
         const d = JSON.parse(e.data || "{}");
@@ -3776,6 +4776,8 @@ function connectOrgEvents() {
         const msg = JSON.parse(e.data || "{}");
         // 浮动消息中心：群聊里 @我 / 专门回我的消息进消息中心
         try { mcCollectGroupMessage(msg); } catch {}
+        // 正式回应到达即收尾状态条（比 task_done 更早，也作为丢事件时的兜底）
+        try { if (msg.ref && gcRuns.has(msg.ref)) gcRunFinish(msg.ref, true); } catch {}
         const channel = String(msg.channel || "");
         const currentChannel = gcState.groupId ? groupChatChannel(gcState.groupId, gcState.chatId) : "";
         if (currentChannel && channel === currentChannel) {
@@ -3889,8 +4891,56 @@ async function renderEdAutonomous() {
   $("#edBody").innerHTML = html;
 }
 
-function renderEdOverview() {
+/** 工作台里的员工级模型下拉：只列「模型与认证」已配置项，老配置补兼容项 */
+function edModelProviderOptions(cur = "") {
+  const list = configuredModels.providers || [];
+  let html = '<option value="">跟随系统默认（不指定）</option>';
+  for (const p of list) html += `<option value="${esc(p.id)}">${esc(p.label || p.id)}（${esc(p.id)}）</option>`;
+  if (cur && !list.some((p) => p.id === cur)) html += `<option value="${esc(cur)}">${esc(cur)}（旧配置）</option>`;
+  return html;
+}
+function edModelOptions(provider, cur = "") {
+  const p = getConfiguredProvider(provider);
+  const models = p?.models || [];
+  let html = '<option value="">不指定模型</option>';
+  for (const m of models) html += `<option value="${esc(m.id)}">${esc(m.name || m.id)}</option>`;
+  if (cur && !models.some((m) => m.id === cur)) html += `<option value="${esc(cur)}">${esc(cur)}（旧配置）</option>`;
+  return html;
+}
+function onEdModelProviderChange() {
+  const p = $("#edModelProvider"), m = $("#edModelSelect");
+  if (p && m) m.innerHTML = edModelOptions(p.value, "");
+}
+async function saveEdEmployeeModel() {
+  if (!unlocked) { toast("请先在左下角解锁编辑", "err"); return; }
   const emp = currentEdEmployee;
+  if (!emp) return;
+  const provider = $("#edModelProvider")?.value || "";
+  const modelId = $("#edModelSelect")?.value || "";
+  if (provider && !modelId) { toast("选了 Provider 后请选模型，或清空 Provider 跟随默认", "err"); return; }
+  try {
+    await api(`/api/org/employees/${encodeURIComponent(emp.id)}`, {
+      method: "PUT", body: JSON.stringify({ unlocked: true, modelProvider: provider, modelId }),
+    });
+    await loadCompany();
+    orgData = null; // 让员工编辑弹窗下次打开时重新拉取，避免看到旧模型
+    currentEdEmployee = empById(emp.id) || currentEdEmployee;
+    toast("员工模型已保存，下次派活生效", "ok");
+    renderEdOverview();
+    const role = (companyData.roles || []).find((r) => r.id === emp.role);
+    const label = provider && modelId ? `${provider}/${modelId}` : "默认";
+    $("#edMeta").textContent = `${role?.label || emp.role || "自定义岗位"} · 员工模型 ${label}`;
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function renderEdOverview() {
+  const emp = currentEdEmployee;
+  if (!emp) return;
+  await ensureConfiguredModels();
+  let resolved = null;
+  try { resolved = await api(`/api/org/model-resolve?employeeId=${encodeURIComponent(emp.id)}`); } catch {}
+  // 异步期间用户可能已切走 tab 或换了员工，避免旧结果覆盖新页面
+  if (currentEdEmployee !== emp || currentEdTab !== "overview") return;
   const myTasks = (companyData?.tasks || []).filter((t) => t.assignee === emp.id);
   const usage = emp.usage || {};
   const usageTokens = Number(usage.totalTokens) || 0;
@@ -3910,9 +4960,28 @@ function renderEdOverview() {
     <button class="btn btn-sm" onclick='resetEmployeeUsage(${JSON.stringify(emp.id)})'>${icon("refresh")}重置累计用量</button>
     <span style="font-size:11px;color:var(--text-3)">${usage.resetAt ? `上次重置 ${esc(fmtSessionTime(usage.resetAt))}` : "含会话、群聊 @ 唤醒与群 SOP 任务消耗"}</span>
   </div>`;
+
+  // 员工级模型基线：可在这里直接改；团队/会话的覆盖不在这里显示，避免误以为被改掉
+  const curProvider = emp.model?.provider || "";
+  const curModel = emp.model?.id || "";
+  const effSpec = resolved?.provider && resolved?.id ? `${resolved.provider}/${resolved.id}` : (curProvider && curModel ? `${curProvider}/${curModel}` : "Pi 默认");
+  const effSource = resolved?.sourceLabel || (curProvider && curModel ? "员工级配置" : "系统默认");
+  const noConfigured = !(configuredModels.providers || []).length;
+  html += `<div class="ed-model-card">
+    <div class="ed-model-head"><h3 class="ed-section-title" style="margin:0">运行模型</h3><span class="ed-model-source" title="默认上下文下的生效结果">当前生效 ${esc(effSpec)} · ${esc(effSource)}</span></div>
+    <div class="ed-model-row">
+      <select id="edModelProvider" onchange="onEdModelProviderChange()">${edModelProviderOptions(curProvider)}</select>
+      <select id="edModelSelect">${edModelOptions(curProvider, curModel)}</select>
+      <button class="btn btn-sm primary" onclick="saveEdEmployeeModel()">${icon("save")}保存</button>
+    </div>
+    <div class="ed-model-note">${noConfigured ? "「模型与认证」里还没有已配置模型，请先去那里设置。" : "员工级基线；团队、子会话可逐级覆盖。改动只对下次派活生效，运行中的会话不变。"}</div>
+  </div>`;
+
   html += `<div style="margin-top:20px"><h3 class="ed-section-title">身份与人格</h3><div class="td-desc">${esc(emp.systemPrompt || "（未设置岗位提示词）")}</div></div>`;
   html += `<div style="margin-top:16px;display:flex;gap:8px;flex-wrap:wrap">${icon("shield")}<span style="font-size:11.5px;color:var(--text-2)">文件系统 ${esc(emp.permissions?.filesystem || "-")} · 命令 ${esc(emp.permissions?.commands || "-")} · 网络 ${esc(emp.permissions?.network || "-")}</span></div>`;
   $("#edBody").innerHTML = html;
+  $("#edModelProvider").value = curProvider;
+  $("#edModelSelect").value = curModel;
 }
 
 async function renderEdMemory() {
@@ -4093,6 +5162,71 @@ async function edSend() {
   } catch (e) { toast(e.message, "err"); }
 }
 
+// ---------- 分层模型：成员模型覆盖矩阵（团队级 / 会话级通用）----------
+/** 下拉选项：空值表示不覆盖，沿用下一层配置 */
+function moModelOptions(selected = "") {
+  const opts = [`<option value="">跟随下层（不覆盖）</option>`];
+  let hasSelected = false;
+  for (const p of (configuredModels.providers || [])) {
+    const items = (p.models || []).map((m) => {
+      const v = `${p.id}|${m.id}`;
+      if (v === selected) hasSelected = true;
+      return `<option value="${esc(v)}" ${v === selected ? "selected" : ""}>${esc(p.label || p.id)} · ${esc(m.name || m.id)}</option>`;
+    }).join("");
+    if (items) opts.push(`<optgroup label="${esc(p.label || p.id)}">${items}</optgroup>`);
+  }
+  // 已保存但当前未配置的模型：保留原值，避免一打开就静默丢配置
+  if (selected && !hasSelected) opts.push(`<option value="${esc(selected)}" selected>${esc(selected)}（旧配置）</option>`);
+  if (!configuredModels.providers?.length) opts.push(`<option value="" disabled>请先在「模型与认证」配置模型</option>`);
+  return opts.join("");
+}
+
+/**
+ * 渲染成员模型矩阵。
+ * overrides: { empId: "provider|modelId" }
+ * opts.showSource=true 时额外展示「当前生效模型及来源」，由后端逐人按 会话>团队>员工>默认 解析。
+ */
+async function renderModelOverrideMatrix(sel, overrides = {}, opts = {}) {
+  const box = $(sel);
+  if (!box) return;
+  box.classList.add("mo-matrix");
+  box.classList.toggle("with-source", !!opts.showSource);
+  await ensureConfiguredModels();
+  if (!companyData) await loadCompany();
+  const emps = companyData?.employees || [];
+  const members = new Set(opts.members || []);
+  let resolved = {};
+  if (opts.showSource && emps.length) {
+    try {
+      const list = await Promise.all(emps.map(async (e) => {
+        const qs = new URLSearchParams({
+          employeeId: e.id, groupId: opts.groupId || "", chatId: opts.chatId || "",
+        });
+        return [e.id, await api(`/api/org/model-resolve?${qs}`)];
+      }));
+      resolved = Object.fromEntries(list);
+    } catch {}
+  }
+  const head = `<div class="mo-head"><span>成员</span><span>模型覆盖</span>${opts.showSource ? "<span>当前生效</span>" : ""}</div>`;
+  const rows = emps.map((e) => {
+    const spec = overrides[e.id] || "";
+    const r = resolved[e.id];
+    const src = !r ? "—" : `${r.spec ? `${r.provider}/${r.id}` : "Pi 默认"} · ${r.sourceLabel || "默认"}`;
+    const chain = r?.chain?.filter((x) => x.spec).map((x) => x.label).join(" › ") || "未配置任何模型，使用 Pi 启动默认";
+    return `<div class="mo-row ${members.has(e.id) ? "" : "mo-outside"}" data-emp="${esc(e.id)}">
+      <span class="mo-name" title="${esc(e.id)}">${esc(e.name || e.id)}${members.has(e.id) ? "" : " <em>非成员</em>"}</span>
+      <select class="mo-select" data-emp="${esc(e.id)}" aria-label="${esc(e.name || e.id)} 的模型覆盖">${moModelOptions(spec)}</select>
+      ${opts.showSource ? `<span class="mo-source" title="${esc(chain)}">${esc(src)}</span>` : ""}
+    </div>`;
+  }).join("");
+  box.innerHTML = emps.length ? head + rows : `<div class="mo-empty">还没有员工，请先到「员工管理」创建</div>`;
+}
+function collectModelOverrides(sel) {
+  const out = {};
+  $$(sel + " select.mo-select").forEach((el) => { if (el.value) out[el.dataset.emp] = el.value; });
+  return out;
+}
+
 // ---------- 团队 Group ----------
 async function loadGroups() {
   await loadCompany();
@@ -4126,6 +5260,7 @@ async function openGroupModal(id = "") {
   await Promise.all([
     renderChipPicker("#gm-skills", g?.skills || [], "skills"),
     renderChipPicker("#gm-workflows", g?.workflows || [], "workflows"),
+    renderModelOverrideMatrix("#gm-modelOverrides", g?.modelOverrides || {}, { members: g?.members || [] }),
   ]);
 }
 function closeGroupModal() { $("#groupModal").classList.add("hidden"); }
@@ -4141,6 +5276,7 @@ async function submitGroup() {
     unlocked: true, id: $("#groupId").value || undefined,
     name: $("#groupName").value.trim(), description: $("#groupDesc").value,
     leader: $("#groupLeader").value, members,
+    modelOverrides: collectModelOverrides("#gm-modelOverrides"),
     skills: pickedChips("#gm-skills"), workflows: pickedChips("#gm-workflows"),
   };
   if (!payload.name) { toast("请填写团队名称", "err"); return; }
@@ -4210,13 +5346,17 @@ function toggleGroupChatMenu(evt, btn, groupId, chatId, chatName) {
   menu.id = "groupChatActionMenu";
   menu.className = "sess-action-menu";
   menu.dataset.key = `${groupId}|${chatId}`;
+  // 与会话卡片的「…」菜单同款：竖向条目 + 删除标红
   menu.innerHTML = `
-    <button onclick='renameGroupChat(${JSON.stringify(groupId)},${JSON.stringify(chatId)},${JSON.stringify(chatName)})'>${icon("edit")} 重命名</button>
-    <button class="danger" onclick='deleteGroupChat(${JSON.stringify(groupId)},${JSON.stringify(chatId)},${JSON.stringify(chatName)})'>${icon("trash")} 删除会话</button>`;
+    <button class="sess-menu-item" onclick='renameGroupChat(${JSON.stringify(groupId)},${JSON.stringify(chatId)},${JSON.stringify(chatName)})'>${icon("edit")}重命名</button>
+    <button class="sess-menu-item danger" onclick='deleteGroupChat(${JSON.stringify(groupId)},${JSON.stringify(chatId)},${JSON.stringify(chatName)})'>${icon("trash")}删除会话</button>`;
   document.body.appendChild(menu);
   const r = btn.getBoundingClientRect();
-  menu.style.left = `${Math.min(r.left, window.innerWidth - 180)}px`;
-  menu.style.top = `${r.bottom + 6}px`;
+  const w = menu.offsetWidth, h = menu.offsetHeight;
+  let top = r.bottom + 6;
+  if (top + h > window.innerHeight - 8) top = r.top - h - 6;
+  menu.style.left = `${Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8))}px`;
+  menu.style.top = `${Math.max(8, top)}px`;
   setTimeout(() => document.addEventListener("click", closeGroupChatMenu, { once: true }), 0);
 }
 async function renameGroupChat(groupId, chatId, oldName) {
@@ -4275,6 +5415,14 @@ async function openGroupChat(groupId, host = "modal", chatId = MAIN_CHAT_ID) {
   if (!g) { toast("团队不存在", "err"); return; }
   gcState.groupId = groupId;
   gcState.chatId = String(chatId || MAIN_CHAT_ID);
+  // 打开即已读：该群会话的 @我 提醒不再留在消息中心
+  mcClearGroupMentions(groupId, gcState.chatId);
+  // 切换会话：清空上一会话的 # 引用与浮层，避免引用串到别的群
+  gcRefs = [];
+  gcRenderRefs();
+  refHide();
+  gcCloseFiles();
+  gcFilesTaskId = ""; gcFilesFile = ""; gcFilesTasks = [];
   gcPendingReplies.clear(); // 切换会话：丢弃上一会话未完成的「正在回应」占位
   gcSopState.activeRunId = ""; // 切换会话时重置流程选中，gcSopLoad 会回退到该会话第一条
   gcSopState.selectedStep = null;
@@ -4290,7 +5438,59 @@ async function openGroupChat(groupId, host = "modal", chatId = MAIN_CHAT_ID) {
   syncGcSummaryToggle();
   connectOrgEvents();
   await Promise.all([gcLoadMessages(), gcSopLoad()]);
+  // 历史消息加载完成后再恢复挂起卡片（gcLoadMessages 会清空消息容器）
+  gcLoadPendingUICards();
+  // 刷新页面后「开始回应」事件已错过：用任务卡的 doing 状态恢复执行状态条
+  gcRestoreRunBar();
   setTimeout(() => $("#gcInput")?.focus(), 120);
+  gcRefreshModelBtn();
+}
+
+/** 会话级成员模型设置：读出当前会话覆盖，并展示每人「当前生效模型及来源」 */
+async function openChatModelModal() {
+  const gid = gcState.groupId;
+  if (!gid) { toast("请先打开一个群聊", "err"); return; }
+  const g = (companyData?.groups || []).find((x) => x.id === gid)
+    || groupsCache.find((x) => x.id === gid);
+  const chatId = gcState.chatId || MAIN_CHAT_ID;
+  const chatName = chatId === MAIN_CHAT_ID ? "群聊" : groupChatName(gid, chatId);
+  $("#cmTitle").textContent = `${g?.name || "群聊"} · ${chatName}`;
+  $("#chatModelModal").classList.remove("hidden");
+  try {
+    const chats = await api(`/api/org/groups/${encodeURIComponent(gid)}/chats`);
+    const chat = chats.find((c) => c.id === chatId) || {};
+    await renderModelOverrideMatrix("#cmOverrides", chat.modelOverrides || {}, {
+      showSource: true, groupId: gid, chatId, members: g?.members || [],
+    });
+  } catch (e) { toast(e.message, "err"); }
+}
+function closeChatModelModal() { $("#chatModelModal").classList.add("hidden"); }
+
+async function saveChatModelOverrides() {
+  const gid = gcState.groupId, chatId = gcState.chatId || MAIN_CHAT_ID;
+  if (!gid) return;
+  const modelOverrides = collectModelOverrides("#cmOverrides");
+  try {
+    await api(`/api/org/groups/${encodeURIComponent(gid)}/chats/${encodeURIComponent(chatId)}/model-overrides`, {
+      method: "POST", body: JSON.stringify({ unlocked: true, modelOverrides }),
+    });
+    toast("本会话成员模型已保存，下次派活生效", "ok");
+    closeChatModelModal();
+    gcRefreshModelBtn();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+/** 群聊头部模型按钮：有覆盖时高亮，并在 title 里显示覆盖人数 */
+async function gcRefreshModelBtn() {
+  const btn = $("#gcModelBtn");
+  if (!btn || !gcState.groupId) return;
+  try {
+    const chats = await api(`/api/org/groups/${encodeURIComponent(gcState.groupId)}/chats`);
+    const chat = chats.find((c) => c.id === (gcState.chatId || MAIN_CHAT_ID));
+    const n = Object.keys(chat?.modelOverrides || {}).length;
+    btn.title = n ? `成员模型设置（本会话已覆盖 ${n} 人）` : "成员模型设置（会话级）";
+    btn.classList.toggle("has-override", n > 0);
+  } catch {}
 }
 
 function closeGroupChat() {
@@ -4305,7 +5505,10 @@ function closeGroupChat() {
     $("#groupChatModal").classList.add("hidden");
   }
   closeSopStart();
+  gcCloseFiles();
+  gcClearRunBar();
   mentionHide();
+  refHide();
   const gid = gcState.groupId;
   const wasSession = gcState.host === "session";
   gcState.groupId = "";
@@ -4470,33 +5673,286 @@ async function gcSend() {
   const text = input.value.trim();
   if (!text) return;
   mentionHide();
+  refHide();
+  // # 引用：视觉标签从发给群的正文剥离，引用会话单独传给后端注入 prompt
+  const referenceFiles = gcRefs.map((r) => r.file);
+  const cleanText = text.replace(/\s*\[#引用:[^\]]*\]\s*/g, " ").trim() || text;
+  const refsBackup = [...gcRefs];
   input.value = "";
   gcState.sending = true;
   try {
     const r = await api(`/api/org/groups/${encodeURIComponent(gcState.groupId)}/messages`, {
-      method: "POST", body: JSON.stringify({ unlocked: true, body: text, chatId: gcState.chatId }),
+      method: "POST", body: JSON.stringify({
+        unlocked: true, body: cleanText, chatId: gcState.chatId,
+        ...(referenceFiles.length ? { referenceFiles } : {}),
+      }),
     });
+    gcRefs = [];
+    gcRenderRefs();
     // 用户消息由 SSE 广播追加；若 SSE 未连上则手动补一条
-    if (!r.message) gcAppendMessage({ from: "human", body: text, createdAt: new Date().toISOString(), type: "group_chat" });
-    if (r.awakened?.length) $("#gcHint").textContent = `已唤醒 ${r.awakened.map((id) => empById(id)?.name || id).join("、")}，完成后会回写群聊`;
+    if (!r.message) gcAppendMessage({ from: "human", body: cleanText, createdAt: new Date().toISOString(), type: "group_chat" });
+    if (referenceFiles.length) $("#gcHint").textContent = `已带 ${referenceFiles.length} 条会话参考 · 等待成员回应`;
+    else if (r.awakened?.length) $("#gcHint").textContent = `已唤醒 ${r.awakened.map((id) => empById(id)?.name || id).join("、")}，完成后会回写群聊`;
     setTimeout(() => {
       const run = gcSopState.run;
       const n = gcSopState.runs.length;
       $("#gcHint").textContent = run?.status === "running"
         ? `${n > 1 ? `${n} 条 SOP 并行 · 当前 ` : ""}阶段 ${run.currentStep + 1}/${run.steps.length} · 输入 /sop next 推进`
-        : "@ 成员唤醒执行 · 输入 /sop start 启动流程";
+        : "@ 成员唤醒执行 · # 引用会话 · 输入 /sop start 启动流程";
     }, 5000);
   } catch (e) {
     toast(e.message, "err");
     input.value = text;
+    gcRefs = refsBackup;
+    gcRenderRefs();
   } finally {
     gcState.sending = false;
   }
 }
 
 function gcKeydown(e) {
+  if (refKeydown(e)) return;
   if (mentionKeydown(e)) return;
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); gcSend(); }
+}
+
+// ---------- 群聊任务产出文件（只读） ----------
+// 群聊链路是「消息 → 任务 → 员工工作区会话」，与会话中心 chatFiles 不同源：
+// 先从 /api/org/tasks 反查本群聊会话的任务及其执行会话文件，再复用 /api/files/* 只读浏览。
+let gcFilesTasks = [];   // 当前群聊会话最近的任务
+let gcFilesTaskId = "";  // 选中的任务
+let gcFilesFile = "";    // 选中任务的执行会话文件（决定工作区根目录）
+let gcFilesRel = "";     // 当前浏览目录
+
+function gcToggleFiles(ev) {
+  const pop = $("#gcFiles");
+  if (!pop) return;
+  if (pop.classList.contains("hidden")) gcOpenFiles(); else gcCloseFiles();
+  ev?.stopPropagation?.();
+}
+function gcOpenFiles() {
+  if (!gcState.groupId) { toast("请先打开一个群聊", "warn"); return; }
+  chatCloseFiles(); // 与会话中心文件面板互斥，避免两个浮层叠加
+  const pop = $("#gcFiles");
+  pop.classList.remove("hidden");
+  gcFilesRel = "";
+  $("#gcFilesCrumb").innerHTML = "";
+  $("#gcFilesView").innerHTML = `<div class="chat-files-empty">选择左侧文件预览</div>`;
+  gcFilesLoadTasks();
+  setTimeout(() => document.addEventListener("click", gcFilesOutside, { once: true }), 0);
+}
+function gcCloseFiles() {
+  $("#gcFiles")?.classList.add("hidden");
+  document.removeEventListener("click", gcFilesOutside);
+}
+function gcFilesOutside(e) {
+  const pop = $("#gcFiles"), btn = $("#gcFilesBtn");
+  if (!pop || pop.classList.contains("hidden")) return;
+  if (!pop.contains(e.target) && !(btn && btn.contains(e.target))) { gcCloseFiles(); return; }
+  setTimeout(() => document.addEventListener("click", gcFilesOutside, { once: true }), 0);
+}
+function gcFilesStateText(t) {
+  return ({ doing: "执行中", review: "待确认", done: "已完成", blocked: "受阻", timeout: "已超时",
+    failed: "执行失败", aborted: "已中止", cancelled: "已取消", todo: "待执行" })[t?.status] || t?.status || "";
+}
+async function gcFilesLoadTasks() {
+  const bar = $("#gcFilesTasks"), tree = $("#gcFilesTree"), view = $("#gcFilesView");
+  if (!bar) return;
+  bar.innerHTML = `<span>加载本群任务…</span>`;
+  tree.innerHTML = `<div class="chat-files-empty">加载中…</div>`;
+  const gid = gcState.groupId, cid = gcState.chatId || MAIN_CHAT_ID;
+  try {
+    const all = await api("/api/org/tasks");
+    gcFilesTasks = (Array.isArray(all) ? all : [])
+      .filter((t) => t.groupId === gid && (t.chatId || MAIN_CHAT_ID) === cid)
+      .sort((a, b) => String(b.updatedAt || b.createdAt || "").localeCompare(String(a.updatedAt || a.createdAt || "")))
+      .slice(0, 20);
+    if (!gcFilesTasks.some((t) => t.id === gcFilesTaskId)) gcFilesTaskId = "";
+    if (!gcFilesTasks.length) {
+      bar.innerHTML = `<span>本群聊还没有可查看的任务</span>`;
+      tree.innerHTML = `<div class="chat-files-empty">（暂无任务）</div>`;
+      view.innerHTML = `<div class="chat-files-empty">群聊里 @ 成员唤醒执行后，这里可以查看他的工作区产出</div>`;
+      gcFilesFile = "";
+      return;
+    }
+    if (!gcFilesTaskId) gcFilesTaskId = gcFilesTasks[0].id;
+    bar.innerHTML = `<span>任务</span><select id="gcFilesTaskSel">` +
+      gcFilesTasks.map((t) => `<option value="${esc(t.id)}"${t.id === gcFilesTaskId ? " selected" : ""}>${esc(String(t.title || t.id).slice(0, 48))}</option>`).join("") +
+      `</select><span class="gc-files-task-status" id="gcFilesTaskStatus"></span>`;
+    $("#gcFilesTaskSel").addEventListener("change", (e) => {
+      gcFilesTaskId = e.target.value;
+      gcFilesRel = ""; gcFilesFile = "";
+      $("#gcFilesCrumb").innerHTML = "";
+      $("#gcFilesView").innerHTML = `<div class="chat-files-empty">选择左侧文件预览</div>`;
+      gcFilesSelectTask();
+    });
+    await gcFilesSelectTask();
+  } catch (err) {
+    bar.innerHTML = `<span class="err">加载失败：${esc(err.message)}</span>`;
+    tree.innerHTML = `<div class="chat-files-empty err">${esc(err.message)}</div>`;
+  }
+}
+async function gcFilesSelectTask() {
+  const t = gcFilesTasks.find((x) => x.id === gcFilesTaskId);
+  if (!t) return;
+  const tree = $("#gcFilesTree"), view = $("#gcFilesView"), status = $("#gcFilesTaskStatus");
+  let file = String(t.sessionFile || "");
+  if (!file) {
+    // 老任务可能只在 run 里记了会话文件：按需拉一次单任务详情，不做 N 次请求
+    try { const d = await api(`/api/org/tasks/${encodeURIComponent(t.id)}`); file = String(d?.runs?.[0]?.sessionFile || ""); } catch {}
+  }
+  if (status) status.textContent = `${gcFilesStateText(t)} · ${fmtTime(t.updatedAt || t.createdAt)}`;
+  if (!file) {
+    tree.innerHTML = `<div class="chat-files-empty">该任务还没有执行会话</div>`;
+    view.innerHTML = `<div class="chat-files-empty">任务尚未派发给 Pi 执行，没有工作区产出</div>`;
+    gcFilesFile = "";
+    return;
+  }
+  gcFilesFile = file;
+  await gcFilesLoadDir("");
+}
+async function gcFilesLoadDir(rel) {
+  gcFilesRel = rel || "";
+  const tree = $("#gcFilesTree"), crumb = $("#gcFilesCrumb");
+  if (!tree || !gcFilesFile) return;
+  tree.innerHTML = `<div class="chat-files-empty">加载中…</div>`;
+  try {
+    const q = new URLSearchParams({ file: gcFilesFile, rel: gcFilesRel });
+    const d = await api(`/api/files/list?${q}`);
+    const parts = gcFilesRel.split("/").filter(Boolean);
+    crumb.innerHTML = `<button data-crumb="" title="工作区根目录">工作区</button>` +
+      parts.map((p, i) => `<span>/</span><button data-crumb="${esc(parts.slice(0, i + 1).join("/"))}">${esc(p)}</button>`).join("");
+    crumb.querySelectorAll("[data-crumb]").forEach((b) => b.addEventListener("click", () => gcFilesLoadDir(b.dataset.crumb)));
+    if (!d.entries.length) { tree.innerHTML = `<div class="chat-files-empty">（空目录）</div>`; return; }
+    tree.innerHTML = d.entries.map((e) => {
+      const ico = e.type === "dir" ? "i-folder" : "i-file";
+      return `<button class="chat-files-item ${e.type === "dir" ? "is-dir" : "is-file"}" data-name="${esc(e.name)}" data-type="${esc(e.type)}" title="${esc(e.name)}">
+        <svg class="icon"><use href="#${ico}"/></svg><span class="cf-name">${esc(e.name)}</span><span class="cf-size">${e.type === "file" ? esc(formatBytes(e.size)) : ""}</span>
+      </button>`;
+    }).join("");
+    tree.querySelectorAll("[data-name]").forEach((b) => b.addEventListener("click", () => {
+      const name = b.dataset.name;
+      const next = gcFilesRel ? `${gcFilesRel}/${name}` : name;
+      if (b.dataset.type === "dir") gcFilesLoadDir(next); else gcFilesPreview(next, name);
+    }));
+  } catch (e) {
+    tree.innerHTML = `<div class="chat-files-empty err">${esc(e.message)}</div>`;
+  }
+}
+async function gcFilesPreview(rel, name) {
+  const view = $("#gcFilesView");
+  if (!view) return;
+  view.innerHTML = `<div class="chat-files-empty">读取中…</div>`;
+  $("#gcFilesTree")?.querySelectorAll(".chat-files-item").forEach((b) => b.classList.toggle("selected", b.dataset.name === name));
+  try {
+    const q = new URLSearchParams({ file: gcFilesFile, rel });
+    const d = await api(`/api/files/read?${q}`);
+    if (d.kind === "binary") {
+      const src = `data:${d.mime};base64,${d.data}`;
+      view.innerHTML = `<div class="chat-files-preview-head"><span>${esc(name)}</span><span class="cf-size">${esc(formatBytes(d.size))}</span></div>` +
+        (d.mime === "application/pdf"
+          ? `<object class="chat-files-pdf" data="${esc(src)}" type="application/pdf"></object>`
+          : `<img class="chat-files-img" src="${esc(src)}" alt="${esc(name)}">`);
+    } else {
+      const lang = esc((d.ext || "").replace(".", "") || "text");
+      view.innerHTML = `<div class="chat-files-preview-head"><span>${esc(name)}</span><span class="cf-actions"><button class="icon-btn" id="gcfDiffBtn" title="查看 Git diff"><svg class="icon"><use href="#i-git-branch"/></svg></button><span class="cf-size">${esc(formatBytes(d.size))}</span></span></div>
+        <pre class="chat-files-code"><code class="lang-${lang}">${esc(d.text)}</code></pre>`;
+      $("#gcfDiffBtn")?.addEventListener("click", () => gcFilesShowDiff(rel, name));
+    }
+  } catch (e) {
+    view.innerHTML = `<div class="chat-files-empty err">${esc(e.message)}</div>`;
+  }
+}
+async function gcFilesShowDiff(rel, name) {
+  const view = $("#gcFilesView");
+  try {
+    const q = new URLSearchParams({ file: gcFilesFile, rel });
+    const d = await api(`/api/files/diff?${q}`);
+    if (!d.hasDiff) { toast("该文件没有未提交的改动", "info"); return; }
+    view.innerHTML = `<div class="chat-files-preview-head"><span>${esc(name)} · Git diff</span><button class="icon-btn" id="gcfBackBtn" title="返回文件内容"><svg class="icon"><use href="#i-arrow-right"/></svg></button></div>
+      <pre class="chat-files-code diff"><code>${esc(d.diff)}</code></pre>`;
+    $("#gcfBackBtn")?.addEventListener("click", () => gcFilesPreview(rel, name));
+  } catch (e) { toast(e.message, "err"); }
+}
+
+// ---------- 群聊执行状态条（进行中常驻，完成 5 秒后自动收起） ----------
+const gcRuns = new Map(); // taskId -> { groupId, chatId, assignee, title, startedAt, tools, finishedAt, ok }
+const GC_RUN_STALE_MS = 20 * 60 * 1000;
+let gcRunTick = null;
+function gcRunStart(d) {
+  if (!d?.taskId || !d.groupId) return;
+  if (!gcRuns.has(d.taskId)) {
+    gcRuns.set(d.taskId, {
+      groupId: d.groupId, chatId: d.chatId || MAIN_CHAT_ID, assignee: d.assignee || "",
+      title: "", startedAt: Date.now(), tools: 0, finishedAt: 0, ok: true,
+    });
+  }
+  gcRunRender();
+}
+function gcRunTool(d) {
+  const r = d?.taskId && gcRuns.get(d.taskId);
+  if (!r || r.finishedAt) return;
+  r.tools += 1;
+  gcRunRender();
+}
+function gcRunFinish(taskId, ok = true) {
+  const r = gcRuns.get(taskId);
+  if (!r || r.finishedAt) return;
+  r.finishedAt = Date.now();
+  r.ok = ok !== false;
+  gcRunRender();
+  setTimeout(() => { gcRuns.delete(taskId); gcRunRender(); }, 5000);
+}
+/** 打开群聊时恢复：刷新页面后 SSE 的「开始」事件已经错过，用任务卡的 doing 状态补上 */
+async function gcRestoreRunBar() {
+  const gid = gcState.groupId, cid = gcState.chatId || MAIN_CHAT_ID;
+  if (!gid) return;
+  try {
+    const all = await api("/api/org/tasks");
+    (Array.isArray(all) ? all : []).forEach((t) => {
+      if (t.status !== "doing" || t.groupId !== gid || (t.chatId || MAIN_CHAT_ID) !== cid) return;
+      if (gcRuns.has(t.id)) return;
+      const ts = Date.parse(t.startedAt || t.updatedAt || t.createdAt || "") || Date.now();
+      gcRuns.set(t.id, { groupId: gid, chatId: cid, assignee: t.assignee || "", title: t.title || "", startedAt: ts, tools: 0, finishedAt: 0, ok: true });
+    });
+    gcRunRender();
+  } catch {}
+}
+function gcClearRunBar() {
+  if (gcRunTick) { clearInterval(gcRunTick); gcRunTick = null; }
+  $("#gcRunBar")?.classList.add("hidden");
+}
+function gcRunElapsed(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+}
+function gcRunRender() {
+  const bar = $("#gcRunBar");
+  if (!bar) return;
+  if (!gcState.groupId) { gcClearRunBar(); return; }
+  const cid = gcState.chatId || MAIN_CHAT_ID;
+  const entries = [...gcRuns.entries()].filter(([, r]) => r.groupId === gcState.groupId && (r.chatId || MAIN_CHAT_ID) === cid);
+  // SSE 丢事件时防卡死：超过 20 分钟仍无终态自动收尾
+  entries.forEach(([id, r]) => { if (!r.finishedAt && Date.now() - r.startedAt > GC_RUN_STALE_MS) gcRunFinish(id, false); });
+  if (!entries.length) { gcClearRunBar(); return; }
+  const running = entries.filter(([, r]) => !r.finishedAt);
+  const done = entries.filter(([, r]) => r.finishedAt).sort((a, b) => b[1].finishedAt - a[1].finishedAt);
+  const picked = running[0] || done[0];
+  if (!picked) { gcClearRunBar(); return; }
+  const [id, r] = picked;
+  const name = empById(r.assignee)?.name || r.assignee || "成员";
+  const dur = gcRunElapsed((r.finishedAt || Date.now()) - r.startedAt);
+  bar.classList.remove("hidden");
+  bar.classList.toggle("done", !!r.finishedAt && r.ok);
+  bar.classList.toggle("failed", !!r.finishedAt && !r.ok);
+  $("#gcRunText").textContent = r.finishedAt
+    ? `${name} 已${r.ok ? "完成" : "结束"}回应 · 用时 ${dur}`
+    : `${name} 正在回应${r.title ? `「${r.title}」` : ""}`;
+  $("#gcRunMeta").textContent = `${r.tools} 次工具 · ${dur}` + (running.length > 1 ? ` · 另有 ${running.length - 1} 个任务` : "");
+  const openBtn = $("#gcRunOpen");
+  if (openBtn) openBtn.onclick = () => viewTask(id);
+  if (running.length && !gcRunTick) gcRunTick = setInterval(gcRunRender, 1000);
+  if (!running.length && gcRunTick) { clearInterval(gcRunTick); gcRunTick = null; }
 }
 
 // ---------- 群 SOP：模板启动 / 阶段流转 / 实时状态 ----------
@@ -4709,6 +6165,94 @@ async function confirmSopStart() {
 }
 
 // ---------- 任务看板 ----------
+// 自主工作（定时巡检）每轮都会建一张任务卡，日积月累会把人工任务淹没。
+// 看板分三个视图：人工任务（默认）/ 自主工作（运行记录）/ 全部（原样）。
+const TASK_SCOPE_KEY = "pi-admin-task-scope";
+const TASK_SCOPES = ["human", "auto", "all"];
+const AUTO_BAD_STATUS = ["timeout", "failed", "cancelled", "aborted", "blocked"];
+let taskScope = "human";
+let autoRunLimit = 12;
+try {
+  const savedScope = localStorage.getItem(TASK_SCOPE_KEY);
+  if (TASK_SCOPES.includes(savedScope)) taskScope = savedScope;
+} catch {}
+
+/** 只认触发器直接发起的巡检任务；群聊/SOP/派发出去的工单不算自主工作 */
+function isAutoTask(t) {
+  return !!(t && (t.source === "trigger" || t.triggerId || (t.tags || []).includes("autonomous")));
+}
+function setTaskScope(scope) {
+  if (!TASK_SCOPES.includes(scope)) return;
+  taskScope = scope;
+  autoRunLimit = 12;
+  try { localStorage.setItem(TASK_SCOPE_KEY, scope); } catch {}
+  renderBoard();
+}
+function taskMoreAutoRuns() { autoRunLimit += 20; renderBoard(); }
+
+/** 顶部摘要：隐藏自主任务卡，但不隐藏它「在不在跑、跑得好不好」 */
+function renderAutoTaskBar() {
+  const seg = $("#taskScopeSeg");
+  if (seg) [...seg.querySelectorAll(".atb-btn")].forEach((b) => b.classList.toggle("active", b.dataset.scope === taskScope));
+  const box = $("#autoTaskSummary");
+  if (!box) return;
+  const autos = (taskBoards || []).filter(isAutoTask);
+  if (!autos.length) { box.innerHTML = `<span class="atb-muted">暂无自主工作</span>`; return; }
+  const dayAgo = Date.now() - 24 * 3600000;
+  const recent = autos.filter((t) => new Date(t.createdAt || 0).getTime() >= dayAgo);
+  const ok = recent.filter((t) => t.status === "done").length;
+  const bad = recent.filter((t) => AUTO_BAD_STATUS.includes(t.status)).length;
+  const running = autos.filter((t) => t.status === "doing").length;
+  const lastAt = autos.reduce((m, t) => (t.createdAt || "") > m ? t.createdAt : m, "");
+  const parts = [
+    `<span class="atb-stat">近 24h 自主运行 <b>${recent.length}</b> 次</span>`,
+    `<span class="atb-stat atb-ok">成功 ${ok}</span>`,
+    `<span class="atb-stat ${bad ? "atb-bad" : "atb-muted"}">异常 ${bad}</span>`,
+  ];
+  if (running) parts.push(`<span class="atb-stat atb-running"><span class="atb-pulse"></span>运行中 ${running}</span>`);
+  parts.push(`<span class="atb-stat atb-muted">最近 ${esc(fmtTime(lastAt))}</span>`);
+  if (taskScope === "human") parts.push(`<span class="atb-stat atb-muted">· 看板已收起 ${autos.length} 条巡检记录</span>`);
+  box.innerHTML = parts.join("");
+}
+
+/** 自主工作视图：统计 + 异常/正常分组的紧凑运行记录，不再平铺成上百张同名卡片 */
+function renderAutoRuns(board) {
+  board.classList.add("board-auto");
+  const list = taskFiltered().slice().sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+  const bad = list.filter((t) => AUTO_BAD_STATUS.includes(t.status));
+  const good = list.filter((t) => !AUTO_BAD_STATUS.includes(t.status) && t.status !== "doing");
+  const running = list.filter((t) => t.status === "doing");
+  const stats = [
+    ["累计运行", list.length, ""],
+    ["异常 / 超时", bad.length, bad.length ? "warn" : ""],
+    ["正常完成", good.length, "ok"],
+    ["正在执行", running.length, ""],
+  ];
+  const row = (t) => {
+    const badS = AUTO_BAD_STATUS.includes(t.status);
+    const cls = t.status === "doing" ? "running" : badS ? "bad" : "ok";
+    return `<div class="auto-run-row" onclick="viewTask('${esc(t.id)}')">
+      <span class="arr-time">${esc(fmtTime(t.createdAt))}</span>
+      <span class="arr-status ${cls}">${esc(taskStatusLabel(t.status))}</span>
+      <span class="arr-title" title="${esc(t.title)}">${esc(t.title)}</span>
+      <span class="arr-open">详情 ›</span>
+    </div>`;
+  };
+  const group = (title, items, empty) => {
+    const shown = items.slice(0, autoRunLimit);
+    const more = items.length > shown.length
+      ? `<div class="auto-run-more"><button class="btn ghost btn-sm" onclick="taskMoreAutoRuns()">显示更多（还有 ${items.length - shown.length} 条）</button></div>` : "";
+    return `<div class="auto-run-group"><div class="auto-run-head">${title}<span class="badge">${items.length}</span></div>
+      ${shown.length ? shown.map(row).join("") : `<div class="board-empty">${empty}</div>`}${more}</div>`;
+  };
+  board.innerHTML = `<div class="auto-run-panel">
+    <div class="auto-run-stats">${stats.map(([label, num, cls]) => `<div class="auto-run-stat ${cls}"><div class="ars-num">${num}</div><div class="ars-label">${label}</div></div>`).join("")}</div>
+    ${group("异常 / 需关注", bad, "近况无异常")}
+    ${running.length ? group("正在执行", running, "") : ""}
+    ${group("正常运行记录", good, "暂无运行记录")}
+    <div class="atb-muted" style="font-size:11px">这里只显示自主工作本身；它派发出去的工单属于人工任务，在「人工任务」视图中查看。</div>
+  </div>`;
+}
 async function loadTasks() {
   await loadCompany();
   const tasks = companyData.tasks || [];
@@ -4732,20 +6276,27 @@ function taskFiltered() {
     return Number.isFinite(n) ? n : 0;
   };
   return taskBoards.filter((t) => {
+    // 视图分流：默认隐藏定时巡检任务卡；「自主工作」视图反过来只留巡检任务
+    if (taskScope === "human" && isAutoTask(t)) return false;
+    if (taskScope === "auto" && !isAutoTask(t)) return false;
     if (fa && t.assignee !== fa) return false;
     if (fp && t.priority !== fp) return false;
     if (fk && !t.title.toLowerCase().includes(fk)) return false;
-    // 终态任务按完成/更新时间限制天数；无时间或超过窗口则隐藏
-    if (cutoff && terminal(t.status) && anchorTime(t) < cutoff) return false;
+    // 终态任务按完成/更新时间限制天数；自主工作视图用自己的「显示更多」分页，不受此限
+    if (taskScope !== "auto" && cutoff && terminal(t.status) && anchorTime(t) < cutoff) return false;
     return true;
   });
 }
 function clearRecentDays() { const el = $("#taskRecentDays"); if (el) { el.value = ""; renderBoard(); } }
 function renderBoard() {
+  const board = $("#taskBoard");
+  if (!board) return;
+  renderAutoTaskBar();
+  if (taskScope === "auto") { renderAutoRuns(board); return; }
+  board.classList.remove("board-auto");
   const cols = [["todo","待执行","grid"],["doing","执行中","activity"],["review","待确认","eye"],["done","执行完成","circle-check"],["blocked","受阻/异常","circle-alert"]];
   const dotColor = { todo: "var(--text-3)", doing: "var(--state-running)", review: "var(--amber)", done: "var(--green)", blocked: "var(--red)" };
   const list = taskFiltered();
-  const board = $("#taskBoard");
   board.innerHTML = cols.map(([key, label]) => {
     const group = list.filter((t) => key === "blocked"
       ? ["blocked", "cancelled", "timeout", "failed", "aborted"].includes(t.status)
@@ -5189,6 +6740,7 @@ document.addEventListener("keydown", (e) => {
     }
   }
   if (e.key === "Escape") {
+    if ($("#gcFiles") && !$("#gcFiles").classList.contains("hidden")) { gcCloseFiles(); return; }
     if ($("#msgCenterPanel") && !$("#msgCenterPanel").classList.contains("hidden")) closeMsgCenter();
     else if (!$("#confirmModal").classList.contains("hidden")) resolveConfirm(false);
     else if (!$("#sopStartModal").classList.contains("hidden")) closeSopStart();
@@ -5464,7 +7016,6 @@ async function bfConnect(file) {
       bfState.streamText = ""; bfState.streamEl = null;
       // 工具折叠条跨 assistant 消息累积，新一轮在 butlerFloatSend 里清空
       bfState.usage = null; bfState.costCny = 0; bfState.costLabels = new Set();
-      $("#butlerHint").textContent = "";
       bfSetRunning(true);
     });
     es.addEventListener("delta", (ev) => {
@@ -5502,8 +7053,7 @@ async function bfConnect(file) {
         bfState.usage = mergeUsages(bfState.usage, d.usage);
         bfState.costCny += Number(d.cost?.cny) || 0;
         if (d.cost?.label) bfState.costLabels.add(d.cost.label);
-        const info = usageInfo(bfState.usage, d.fx, bfState.costCny, [...bfState.costLabels].join("、"));
-        if (info) $("#butlerHint").textContent = `${info.long} · 本轮累计`;
+        // 本轮用量由管家侧自己的徽标展示，底部不再写长文本避免撑高/闪动
       }
       bfState.streamEl = null; bfState.streamText = "";
     });
@@ -5574,22 +7124,33 @@ async function bfFillModels() {
 // ============================================================
 const MC_STORE_KEY = "pi-admin-msg-center";
 const MC_MSG_TTL_MS = 24 * 60 * 60 * 1000;   // 未读消息 24 小时过期
+const MC_UI_TTL_MS = 10 * 60 * 1000;         // Pi 交互请求最长挂 10 分钟，过期不再占着消息中心
 const MC_DONE_TTL_MS = 6 * 60 * 60 * 1000;   // 已完成任务在监控里保留 6 小时
 const MC_STATE = { tab: "messages" };
 
 function mcLoad() {
   try {
     const arr = JSON.parse(localStorage.getItem(MC_STORE_KEY) || "[]");
-    return Array.isArray(arr) ? arr : [];
+    if (!Array.isArray(arr)) return [];
+    // 兼容早期入列时没写 id 的旧消息：补稳定 id，否则点击时 mcOpenMessage 定位不到
+    let dirty = false;
+    const out = arr.map((m, i) => {
+      if (!m || m.id) return m;
+      dirty = true;
+      return { ...m, id: `mc_legacy_${i}_${m.at || 0}_${m.key || ""}` };
+    });
+    if (dirty) mcSave(out);
+    return out;
   } catch { return []; }
 }
 function mcSave(list) {
   try { localStorage.setItem(MC_STORE_KEY, JSON.stringify(list)); } catch {}
 }
-/** 过期过滤：已读一律移除；未读超过 24 小时移除 */
+/** 过期过滤：已读一律移除；未读超过 24 小时移除；Pi 交互请求超过 10 分钟移除 */
 function mcPrune(list) {
   const now = Date.now();
-  const kept = list.filter((m) => !m.read && (now - (m.at || 0)) < MC_MSG_TTL_MS);
+  const kept = list.filter((m) => !m.read && (now - (m.at || 0)) < MC_MSG_TTL_MS &&
+    !(String(m.key || "").startsWith("ui:") && now - (m.at || 0) > MC_UI_TTL_MS));
   if (kept.length !== list.length) mcSave(kept);
   return kept;
 }
@@ -5598,7 +7159,8 @@ function mcPush(msg) {
   if (!msg || !msg.key) return;
   let list = mcLoad();
   list = list.filter((m) => m.key !== msg.key); // 同任务同状态只保留最新一条
-  list.unshift({ ...msg, at: Date.now(), read: false });
+  const id = msg.id || `mc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  list.unshift({ ...msg, id, at: Date.now(), read: false });
   if (list.length > 200) list = list.slice(0, 200); // 兜底上限，防止极端堆积
   mcSave(list);
   mcRefreshBadge();
@@ -5616,6 +7178,18 @@ function mcRefreshBadge() {
   if (tabCount) { tabCount.textContent = String(n); tabCount.classList.toggle("hidden", n === 0); }
   const hint = $("#mcFootHint");
   if (hint && MC_STATE.tab === "messages") hint.textContent = `未读 ${n} · 消息保留 24 小时，已读即移除`;
+}
+
+/** 打开某条群聊即视作已读：清掉该群的 @我 提醒，避免看完还亮着红点 */
+function mcClearGroupMentions(groupId, chatId) {
+  const list = mcLoad();
+  const keep = list.filter((m) => !(m.kind === "mention"
+    && String(m.groupId || "") === String(groupId || "")
+    && String(m.chatId || MAIN_CHAT_ID) === String(chatId || MAIN_CHAT_ID)));
+  if (keep.length === list.length) return;
+  mcSave(keep);
+  mcRefreshBadge();
+  if (!$("#msgCenterPanel")?.classList.contains("hidden")) mcRender();
 }
 
 const MC_KIND = {
@@ -5641,10 +7215,33 @@ async function toggleMsgCenter() {
   if (panel.classList.contains("hidden")) openMsgCenter();
   else closeMsgCenter();
 }
+/** 消息中心面板定位：用户手动拖过就用存档，否则贴近 Dock（Dock 移动后随之更新） */
+function mcPlacePanel(panel) {
+  if (!panel) return;
+  const p = bfLoadPos(MC_WIN_POS_KEY);
+  if (p) {
+    // 按存档精确复位：禁用飞入动画，否则 transform 会让视觉位置偏移十几像素
+    panel.classList.add("bf-moved");
+    panel.style.left = `${p.left}px`; panel.style.top = `${p.top}px`;
+    panel.style.right = "auto"; panel.style.bottom = "auto";
+    bfClampToViewport(panel);
+    return;
+  }
+  const dock = $("#floatDock");
+  if (!dock) return;
+  const d = dock.getBoundingClientRect();
+  const w = panel.offsetWidth || 396, h = panel.offsetHeight || 580;
+  let left = d.right - w, top = d.top - h - 12;
+  if (top < 8) top = Math.min(window.innerHeight - h - 8, d.bottom + 12);
+  panel.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, left))}px`;
+  panel.style.top = `${Math.max(8, top)}px`;
+  panel.style.right = "auto"; panel.style.bottom = "auto";
+}
 function openMsgCenter() {
   const panel = $("#msgCenterPanel");
   if (!panel) return;
   panel.classList.remove("hidden");
+  mcPlacePanel(panel);
   const fab = $("#msgCenterFab");
   if (fab) { fab.classList.add("active"); fab.setAttribute("aria-expanded", "true"); }
   // 打开即把管家收起，避免两个浮层叠在一起
@@ -5839,6 +7436,26 @@ function mcCleanExpired() {
 }
 
 /** 从组织事件收集消息：由 connectOrgEvents 调用 */
+/** 非群聊任务的 Pi 交互请求：进消息中心；应答/超时后自动移除，不留过期提醒 */
+function mcCollectTaskUI(type, d) {
+  const id = String(d?.id || "");
+  if (!id) return;
+  const key = `ui:${id}`;
+  if (type === "task_ui_resolved") {
+    mcSave(mcLoad().filter((m) => m.key !== key));
+    mcRefreshBadge();
+    if (!$("#msgCenterPanel")?.classList.contains("hidden")) mcRender();
+    return;
+  }
+  const ask = String(d.title || d.message || d.method || "需要你回应").replace(/\s+/g, " ").slice(0, 90);
+  const taskTitle = String(d.taskTitle || "").slice(0, 60);
+  mcPush({
+    key, kind: "confirm", title: "Pi 需要你回应",
+    body: taskTitle ? `${taskTitle} · ${ask}` : ask,
+    taskId: String(d.taskId || ""), file: String(d.sessionFile || ""), taskTitle,
+  });
+  mcSetNotify();
+}
 function mcCollectEvent(type, d) {
   const taskId = d.taskId || "";
   const note = d.note || "";
@@ -5868,19 +7485,33 @@ function mcCollectEvent(type, d) {
       break;
   }
 }
+/** 当前是否正开着这条群聊：正在看着的回复不再进消息中心 */
+function mcViewingGroup(groupId, chatId) {
+  if (document.hidden) return false;
+  if (!gcState.groupId || String(gcState.groupId) !== String(groupId)) return false;
+  if (String(gcState.chatId || MAIN_CHAT_ID) !== String(chatId || MAIN_CHAT_ID)) return false;
+  if (gcState.host === "session") {
+    return !!$("#view-sessions")?.classList.contains("active") && !$("#sessionGroupHost")?.classList.contains("hidden");
+  }
+  return !$("#groupChatModal")?.classList.contains("hidden");
+}
+
 /** 群聊里 @我：员工回应里 to=human 或正文含 @我/@你 */
 function mcCollectGroupMessage(msg) {
   if (!msg || msg.from === "human") return;
   const body = String(msg.body || "");
-  const toMe = msg.to === "human" || /@(我|你|human)\b/.test(body);
+  // 中文后面没有 \b 边界，用「后面不是英文字母/数字」判定，@我 才能识别
+  const toMe = msg.to === "human" || /@(我|你|human)(?![a-zA-Z0-9])/.test(body);
   if (!toMe) return;
   const channel = String(msg.channel || "");
   const m = channel.match(/^group:([^#]+)(?:#(.+))?$/);
   if (!m) return;
+  // 已经打开这条群聊并正在看：消息就在眼前，不必再点亮消息中心
+  if (mcViewingGroup(m[1], m[2] || MAIN_CHAT_ID)) return;
   mcPush({
     key: `mention:${msg.id}`, kind: "mention",
     title: `${empName(msg.from) || msg.from} 在群里提到你`,
-    body: body.replace(/@(我|你|human)\b/g, "").trim().slice(0, 120),
+    body: body.replace(/@(我|你|human)(?![a-zA-Z0-9])/g, "").trim().slice(0, 120),
     groupId: m[1], chatId: m[2] || MAIN_CHAT_ID,
   });
   mcSetNotify();
@@ -5889,9 +7520,11 @@ function mcCollectGroupMessage(msg) {
 async function openButlerFloat() {
   const box = bfBox();
   if (!box) return;
-  // 首次打开时按保存的位置恢复（隐藏态测不到尺寸，只能在这里做）
-  if (box.style.left === "" && bfLoadPos(BF_WIN_POS_KEY)) bfRestoreWinPos();
+  // 隐藏态测不到尺寸，先显示再定位：手动拖过用存档，否则贴近 Dock
   box.classList.remove("hidden");
+  bfPlacePanel(box);
+  // 打开管家即收起消息中心，避免两个浮层叠在一起
+  if ($("#msgCenterPanel") && !$("#msgCenterPanel").classList.contains("hidden")) closeMsgCenter();
   const fab = $("#butlerFab");
   if (fab) { fab.classList.add("active"); fab.setAttribute("aria-expanded", "true"); }
   if (!bfState.file || !bfState.es) {
@@ -5920,7 +7553,6 @@ async function butlerFloatSend() {
   const message = input.value.trim();
   if (!message) return;
   input.value = "";
-  $("#butlerHint").textContent = "";
   try {
     await api("/api/chat/send", {
       method: "POST",
@@ -5974,9 +7606,14 @@ async function butlerFloatNewChat() {
   } catch (e) { toast(e.message, "err"); }
 }
 
-// ===== 浮动管家拖拽：Pointer Events（鼠标+触屏），位置持久化 =====
+// ===== 浮动拖拽：Pointer Events（鼠标+触屏），位置持久化 =====
 const BF_WIN_POS_KEY = "pi-admin-butler-pos";
-const BF_FAB_POS_KEY = "pi-admin-butler-fab-pos";
+const BF_FAB_POS_KEY = "pi-admin-butler-fab-pos";   // 旧管家按钮位置：兼容迁移到合并 Dock
+const FLOAT_DOCK_POS_KEY = "pi-admin-float-dock-pos";
+const MC_WIN_POS_KEY = "pi-admin-mc-pos";
+let floatDockDragged = false;
+function dockMsgClick() { if (floatDockDragged) return; toggleMsgCenter(); }
+function dockButlerClick() { if (floatDockDragged) return; toggleButlerFloat(); }
 
 function bfLoadPos(key) {
   try {
@@ -5997,19 +7634,40 @@ function bfClampToViewport(el) {
   el.style.left = `${Math.max(m, Math.min(window.innerWidth - r.width - m, r.left))}px`;
   el.style.top = `${Math.max(m, Math.min(window.innerHeight - r.height - m, r.top))}px`;
 }
-function bfRestoreWinPos() {
-  const box = bfBox();
-  if (!box) return;
+/** 管家面板定位：用户手动拖过就用存档，否则贴近 Dock（Dock 移动后随之更新） */
+function bfPlacePanel(panel) {
+  if (!panel) return;
   const p = bfLoadPos(BF_WIN_POS_KEY);
-  if (!p) return;
-  // 隐藏状态下 offsetWidth 为 0，先显示再按视口校正
-  box.classList.remove("hidden");
-  box.style.left = `${p.left}px`;
-  box.style.top = `${p.top}px`;
-  box.style.right = "auto";
-  box.style.bottom = "auto";
-  bfClampToViewport(box);
-  box.classList.add("hidden");
+  if (p) {
+    // 按存档精确复位：禁用飞入动画，否则 transform 会让视觉位置偏移十几像素
+    panel.classList.add("bf-moved");
+    panel.style.left = `${p.left}px`;
+    panel.style.top = `${p.top}px`;
+    panel.style.right = "auto";
+    panel.style.bottom = "auto";
+    panel.style.height = "";
+    bfClampToViewport(panel);
+    return;
+  }
+  const dock = $("#floatDock");
+  if (!dock) return;
+  const d = dock.getBoundingClientRect();
+  const m = 8, gap = 12;
+  const w = panel.offsetWidth || 420;
+  // 记住自然高度：空间不足时只压缩当前显示高度，下次仍能恢复
+  const naturalH = Number(panel.dataset.bfNaturalHeight || 0) || panel.offsetHeight || Math.min(610, window.innerHeight - 120);
+  panel.dataset.bfNaturalHeight = String(naturalH);
+  // 优先放 Dock 上方；上方不够就放下方，还不够就选空间更大的一侧并压缩高度，避免遮住 Dock
+  const above = d.top - gap - m, below = window.innerHeight - d.bottom - gap - m;
+  const useAbove = above >= below;
+  const h = Math.min(naturalH, Math.max(160, useAbove ? above : below));
+  const left = Math.max(m, Math.min(window.innerWidth - w - m, d.right - w));
+  const top = Math.max(m, Math.min(window.innerHeight - h - m, useAbove ? d.top - gap - h : d.bottom + gap));
+  panel.style.left = `${left}px`;
+  panel.style.top = `${top}px`;
+  panel.style.height = `${h}px`;
+  panel.style.right = "auto";
+  panel.style.bottom = "auto";
 }
 
 /** 通用拖拽绑定：handle 是拖拽把手，target 是被移动元素 */
@@ -6019,9 +7677,9 @@ function bfAttachDrag(handle, target, key, opts = {}) {
   const threshold = 4;
   handle.addEventListener("pointerdown", (e) => {
     // 排除把手/目标内部的可交互子元素（如窗口标题栏里的按钮）；
-    // 但把手自身就是 button（浮动按钮）时允许拖动。
+    // allowInteractive 用于合并 Dock：内部两个按钮本身也是点击入口，整块都要能拖。
     const interactive = e.target.closest("button, a, input, select, textarea");
-    if (interactive && interactive !== handle && interactive !== target) return;
+    if (interactive && interactive !== handle && interactive !== target && !opts.allowInteractive) return;
     if (e.button !== undefined && e.button !== 0) return;
     const rect = target.getBoundingClientRect();
     target.style.left = `${rect.left}px`;
@@ -6030,71 +7688,97 @@ function bfAttachDrag(handle, target, key, opts = {}) {
     target.style.bottom = "auto";
     sx = e.clientX; sy = e.clientY; ox = rect.left; oy = rect.top;
     dragging = true; moved = false;
-    try { handle.setPointerCapture(e.pointerId); } catch {}
-    e.preventDefault();
+    // 不在这里 preventDefault / setPointerCapture：否则 click 会被派发到把手而非内部按钮
   });
-  handle.addEventListener("pointermove", (e) => {
+  // 用 window 级监听而不是 handle 级：拖动中移出把手也能跟上，且 click 仍落回原按钮
+  const move = (e) => {
     if (!dragging) return;
     const dx = e.clientX - sx, dy = e.clientY - sy;
     if (!moved && Math.abs(dx) + Math.abs(dy) > threshold) moved = true;
     if (!moved) return;
+    e.preventDefault();
     document.body.classList.add("bf-dragging");
     target.classList.add("bf-dragging-target");
     const r = target.getBoundingClientRect();
     const m = 8;
     target.style.left = `${Math.max(m, Math.min(window.innerWidth - r.width - m, ox + dx))}px`;
     target.style.top = `${Math.max(m, Math.min(window.innerHeight - r.height - m, oy + dy))}px`;
-  });
-  const end = (e) => {
+  };
+  const end = () => {
     if (!dragging) return;
     dragging = false;
-    try { handle.releasePointerCapture(e.pointerId); } catch {}
     document.body.classList.remove("bf-dragging");
     target.classList.remove("bf-dragging-target");
     if (moved) {
+      // 拖过后固化：否则移除 .bf-dragging-target 时 bf-in 动画会重播，
+      // 其 transform(scale/translateY) 会让 getBoundingClientRect 偏移，存下错误位置
+      target.classList.add("bf-moved");
       bfSavePos(key, target);
       opts.onDragEnd?.();
     }
   };
-  handle.addEventListener("pointerup", end);
-  handle.addEventListener("pointercancel", end);
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", end);
+  window.addEventListener("pointercancel", end);
   return () => moved;
 }
 
 function bfInitDrag() {
-  const box = bfBox(), fab = $("#butlerFab"), head = $("#butlerFloatHead");
-  if (!box || !fab || !head) return;
+  const box = bfBox(), dock = $("#floatDock"), head = $("#butlerFloatHead");
+  if (!box || !dock || !head) return;
 
-  // 浮动窗：拖标题栏；双击标题栏复位到右下角
+  // 管家窗口：拖标题栏；双击标题栏复位到右下角
   bfAttachDrag(head, box, BF_WIN_POS_KEY);
   head.addEventListener("dblclick", (e) => {
     if (e.target.closest("button")) return;
     try { localStorage.removeItem(BF_WIN_POS_KEY); } catch {}
+    box.classList.remove("bf-moved");
     box.style.left = ""; box.style.top = ""; box.style.right = ""; box.style.bottom = "";
     toast("管家窗口已复位到右下角", "ok");
   });
 
-  // 浮动按钮：自身可拖，拖动后抑制 click（避免误开窗口）
-  let fabDragged = false;
-  bfAttachDrag(fab, fab, BF_FAB_POS_KEY, {
-    onDragEnd: () => { fabDragged = true; setTimeout(() => { fabDragged = false; }, 80); },
-  });
-  fab.addEventListener("click", () => {
-    if (fabDragged) return;
-    toggleButlerFloat();
+  // 消息中心窗口：同样支持拖标题栏，双击复位
+  const mcPanel = $("#msgCenterPanel"), mcHead = $("#msgCenterHead");
+  if (mcPanel && mcHead) {
+    bfAttachDrag(mcHead, mcPanel, MC_WIN_POS_KEY);
+    mcHead.addEventListener("dblclick", (e) => {
+      if (e.target.closest("button")) return;
+      try { localStorage.removeItem(MC_WIN_POS_KEY); } catch {}
+      mcPanel.classList.remove("bf-moved");
+      mcPanel.style.left = ""; mcPanel.style.top = ""; mcPanel.style.right = ""; mcPanel.style.bottom = "";
+      toast("消息中心已复位", "ok");
+    });
+  }
+
+  // 合并 Dock（消息中心 + 管家两个图标）：整块可拖，拖后抑制 click 防止误开面板
+  bfAttachDrag(dock, dock, FLOAT_DOCK_POS_KEY, {
+    allowInteractive: true,
+    onDragEnd: () => {
+      floatDockDragged = true; setTimeout(() => { floatDockDragged = false; }, 100);
+      // 面板开着且用户没手动拖过它时，跟着 Dock 一起挪
+      if (mcPanel && !mcPanel.classList.contains("hidden") && !bfLoadPos(MC_WIN_POS_KEY)) mcPlacePanel(mcPanel);
+      if (box && !box.classList.contains("hidden") && !bfLoadPos(BF_WIN_POS_KEY)) bfPlacePanel(box);
+    },
   });
 
-  // 启动时恢复按钮位置；窗口在首次打开时恢复（隐藏态无法测量尺寸）
-  const fabPos = bfLoadPos(BF_FAB_POS_KEY);
-  if (fabPos) {
-    fab.style.left = `${fabPos.left}px`;
-    fab.style.top = `${fabPos.top}px`;
-    fab.style.right = "auto";
-    fab.style.bottom = "auto";
-    bfClampToViewport(fab);
+  // 恢复 Dock 位置：新 key 优先，兼容旧版管家按钮位置
+  const dockPos = bfLoadPos(FLOAT_DOCK_POS_KEY) || bfLoadPos(BF_FAB_POS_KEY);
+  if (dockPos) {
+    dock.style.left = `${dockPos.left}px`;
+    dock.style.top = `${dockPos.top}px`;
+    dock.style.right = "auto";
+    dock.style.bottom = "auto";
+    bfClampToViewport(dock);
   }
-  // 视口变化时把已固定的元素拉回可视区
-  window.addEventListener("resize", () => { bfClampToViewport(box); bfClampToViewport(fab); });
+  // 视口变化：未手动拖过的管家窗口跟随 Dock 重新贴近，其余只拉回可视区
+  window.addEventListener("resize", () => {
+    bfClampToViewport(dock);
+    if (box && !box.classList.contains("hidden")) {
+      if (bfLoadPos(BF_WIN_POS_KEY)) bfClampToViewport(box);
+      else bfPlacePanel(box);
+    }
+    if (mcPanel && !mcPanel.classList.contains("hidden")) bfClampToViewport(mcPanel);
+  });
 }
 
 /** 兼容旧入口：侧边栏导航与命令面板仍调用 openButler */
@@ -6391,6 +8075,7 @@ loadOverview()
     if (focusOn) toggleFocusMode(true);
     renderCommands();
     connectOrgEvents();
+    loadUIExtensions(); // 技能包 UI 扩展点，供会话消息按钮使用
     try { mcRefreshBadge(); } catch {}
   })
   .catch((e) => toast(`连接失败：${e.message}`, "err"));

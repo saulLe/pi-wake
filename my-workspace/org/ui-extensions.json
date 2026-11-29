@@ -1,0 +1,13 @@
+[
+  {
+    "id": "example_disabled",
+    "enabled": false,
+    "bundleId": "",
+    "scope": "assistant",
+    "match": "",
+    "note": "示例（默认禁用）。复制此条目并设 enabled=true 即可生效。字段：match=匹配消息正文的正则（留空匹配所有）；scope=assistant|user；actions=按钮数组。",
+    "actions": [
+      { "label": "示例按钮", "icon": "copy", "action": "copy", "value": "" }
+    ]
+  }
+]
