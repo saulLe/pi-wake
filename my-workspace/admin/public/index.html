@@ -63,6 +63,8 @@
   <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></symbol>
   <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10M6.3 5.7a9 9 0 1 0 11.4 0"/></symbol>
   <symbol id="i-restart" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 4v7h-7"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4l12 8-12 8z"/></symbol>
   <symbol id="i-circle-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
   <symbol id="i-circle-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></symbol>
   <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M4 4h16l2 10v6H2v-6zM2 14h5l2 3h6l2-3h5"/></symbol>
@@ -110,6 +112,7 @@
         <button class="nav-item" data-tab="collab"><svg class="icon"><use href="#i-activity"/></svg><span>协作中心</span></button>
         <button class="nav-item" data-tab="autonomous"><svg class="icon"><use href="#i-zap"/></svg><span>自主工作</span></button>
         <button class="nav-item" data-tab="knowledge"><svg class="icon"><use href="#i-database"/></svg><span>知识库</span></button>
+        <button class="nav-item" data-tab="memoryCenter"><svg class="icon"><use href="#i-sparkle"/></svg><span>记忆中心</span><span class="nav-badge hidden" id="memNavBadge">0</span></button>
       </div>
       <div class="nav-section">
         <div class="nav-label">配置</div>
@@ -121,6 +124,7 @@
         <button class="nav-item" onclick="openCommandPalette()"><svg class="icon"><use href="#i-command"/></svg><span>命令面板</span><kbd>⌘K</kbd></button>
         <button class="nav-item" data-focus-toggle onclick="toggleFocusMode()" title="只显示会话中心，最大化工作区（Alt+F）"><svg class="icon"><use href="#i-focus"/></svg><span class="focus-label">专注模式</span><kbd>⌥F</kbd></button>
         <button class="nav-item" onclick="refreshAll()"><svg class="icon"><use href="#i-refresh"/></svg><span>刷新数据</span></button>
+        <button class="nav-item" id="hibernateNav" onclick="toggleHibernate()"><svg class="icon"><use href="#i-pause"/></svg><span class="hibernate-label">休眠服务</span></button>
         <button class="nav-item" onclick="openRestartModal()"><svg class="icon"><use href="#i-restart"/></svg><span>重启服务</span></button>
       </div>
     </nav>
@@ -132,6 +136,11 @@
 
   <!-- ===== 主区域 ===== -->
   <main class="main">
+    <div class="hibernate-banner hidden" id="hibernateBanner">
+      <svg class="icon"><use href="#i-pause"/></svg>
+      <div class="hb-text"><b>服务已休眠</b><span>Pi 子进程与定时任务已释放，系统资源占用已降到最低。需要干活时点右侧「结束休眠」。</span></div>
+      <button class="btn primary" onclick="toggleHibernate()"><svg class="icon"><use href="#i-play"/></svg>结束休眠</button>
+    </div>
     <header class="topbar">
       <div class="breadcrumb">
         <svg class="icon"><use href="#i-box"/></svg>
@@ -143,6 +152,7 @@
         <span class="status-pill"><span class="dot ok"></span><span id="statusText">已连接</span></span>
         <span class="sep-text">/</span>
         <span class="clock" id="clock"></span>
+        <button class="icon-btn hibernate-btn" id="hibernateBtn" onclick="toggleHibernate()" title="休眠：释放 Pi 子进程与定时任务，节省系统资源" aria-label="休眠服务"><svg class="icon"><use href="#i-pause"/></svg></button>
         <button class="icon-btn restart-btn" onclick="openRestartModal()" title="重启管理服务" aria-label="重启管理服务"><svg class="icon"><use href="#i-restart"/></svg></button>
         <button class="icon-btn" data-focus-toggle onclick="toggleFocusMode()" title="专注模式：只显示会话中心（Alt+F）" aria-label="专注模式"><svg class="icon"><use href="#i-focus"/></svg></button>
         <div class="theme-seg" role="group" aria-label="界面主题">
@@ -394,7 +404,7 @@
           <div class="panel-head"><h2>员工列表</h2><span class="badge" id="employeeCount">—</span></div>
           <div class="panel-body no-pad">
             <table class="table" id="employeeTable">
-              <thead><tr><th>员工</th><th>岗位</th><th>部门</th><th>汇报对象</th><th>模型</th><th>技能</th><th>累计 Token</th><th>累计金额</th><th>状态</th><th>操作</th></tr></thead>
+              <thead><tr><th>员工</th><th>岗位</th><th>部门</th><th>汇报对象</th><th>模型</th><th>技能</th><th>今日 Token</th><th>今日金额</th><th>累计 Token</th><th>累计金额</th><th>状态</th><th>操作</th></tr></thead>
               <tbody></tbody>
             </table>
           </div>
@@ -630,10 +640,50 @@
         <div class="knowledge-grid" id="knowledgeGrid"><div class="skeleton-line" style="margin:18px"></div></div>
       </section>
 
+      <!-- 记忆中心：全局查看所有员工记忆 -->
+      <section class="view" id="view-memoryCenter">
+        <div class="view-head">
+          <div><h1>记忆中心</h1><p>全局查看所有员工的长期记忆与待确认候选。待确认的条目采纳后才会注入执行上下文。</p></div>
+          <div class="head-actions">
+            <button class="btn" onclick="loadMemoryCenter()"><svg class="icon"><use href="#i-refresh"/></svg>刷新</button>
+          </div>
+        </div>
+        <div class="mem-stats" id="memStats"></div>
+        <div class="toolbar">
+          <div class="filters" id="memFilters"></div>
+          <div class="search-box"><svg class="icon"><use href="#i-search"/></svg><input id="memSearch" placeholder="搜索记忆内容、员工、来源…" autocomplete="off" oninput="renderMemoryCenter()"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>全部记忆</h2><span class="badge" id="memCount">—</span></div>
+          <div class="panel-body" id="memCenterBody"><div class="skeleton-line" style="margin:18px"></div></div>
+        </div>
+      </section>
+
       <!-- 设置编辑 -->
       <section class="view" id="view-settings">
         <div class="view-head">
           <div><h1>设置编辑</h1><p>图形化查看和编辑配置 JSON，带字段说明，避免手写出错。</p></div>
+        </div>
+
+        <!-- 精简总结模型（全局） -->
+        <div class="panel retention-card">
+          <div class="panel-head">
+            <h2><svg class="icon"><use href="#i-sparkle"/></svg> 精简总结 · 全局模型</h2>
+            <div class="head-actions">
+              <span class="channel-hint" id="summaryModelHint">加载中…</span>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="retention-controls">
+              <label class="retention-field">总结使用
+                <select id="summaryGlobalModel" onchange="summaryGlobalModelChange()">
+                  <option value="">跟随聊天模型</option>
+                </select>
+              </label>
+              <span class="form-hint" style="margin:0">配一次，全局生效</span>
+            </div>
+            <p class="form-hint">控制「精简总结」调用哪个模型：<b>跟随聊天模型</b>＝每条回复用所在会话/员工当前的模型；<b>指定模型</b>＝所有会话和群聊固定用同一模型，不受会话切换影响。群聊无单一聊天模型，选「跟随」时按系统默认模型处理。</p>
+          </div>
         </div>
 
         <!-- 会话自动清理 -->
@@ -669,6 +719,32 @@
             <p class="form-hint">按会话文件最后更新时间判断。管家会话、正在对话的会话和最近 N 条永不清理。启用后服务每 6 小时自动检查一次；清理会直接删除文件以真正释放空间，不可恢复。</p>
             <div id="retentionCandidates" class="retention-list"></div>
             <div id="retentionLastRun" class="retention-last"></div>
+          </div>
+        </div>
+
+        <!-- 备份快照清理 -->
+        <div class="panel retention-card">
+          <div class="panel-head">
+            <h2><svg class="icon"><use href="#i-trash"/></svg> 备份快照清理</h2>
+            <div class="head-actions">
+              <span class="channel-hint" id="backupScanSummary">加载中…</span>
+              <button class="btn ghost btn-sm" onclick="loadBackupScan()"><svg class="icon"><use href="#i-refresh"/></svg>刷新</button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="retention-controls">
+              <label class="retention-field">删除
+                <select id="backupCutoff">
+                  <option value="1">1 天前（只留今天）</option>
+                  <option value="3">3 天前</option>
+                  <option value="7">7 天前</option>
+                  <option value="all">全部备份</option>
+                </select> 的快照
+              </label>
+              <button class="btn danger btn-sm" onclick="openBackupCleanupConfirm()"><svg class="icon"><use href="#i-trash"/></svg>立即清理</button>
+            </div>
+            <p class="form-hint">备份是每次修改配置前的历史快照，当前生效配置不受影响。删除以释放磁盘，不可恢复。按日期整批删除，保留所选日期之后的快照。</p>
+            <div id="backupScanList" class="retention-list"></div>
           </div>
         </div>
 
@@ -1559,6 +1635,35 @@
   </div>
 </div>
 
+<!-- ===== 备份快照清理确认 ===== -->
+<div id="backupCleanupModal" class="modal hidden">
+  <div class="modal-backdrop" onclick="closeBackupCleanupConfirm()"></div>
+  <div class="modal-card">
+    <div class="modal-head">
+      <span class="modal-head-icon"><svg class="icon"><use href="#i-trash"/></svg></span>
+      <div><h2>清理备份快照</h2><p>删除后不可恢复，当前生效配置不受影响</p></div>
+      <button class="icon-btn" onclick="closeBackupCleanupConfirm()" title="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <div class="notice warn">
+        <span class="notice-icon"><svg class="icon"><use href="#i-alert"/></svg></span>
+        <div>将删除所选日期之前的全部备份批次，直接释放磁盘、无法恢复。当前生效配置和会话本体不受影响，但你将无法回退到被删除的历史版本。</div>
+      </div>
+      <div class="kv-grid" style="margin-top:14px">
+        <div class="kv"><span class="k">删除范围</span><b class="v" id="backupConfirmRange">—</b></div>
+        <div class="kv"><span class="k">预计释放</span><b class="v" id="backupConfirmBytes">—</b></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span class="modal-foot-hint"><svg class="icon"><use href="#i-shield"/></svg> 当前配置不受影响</span>
+      <div class="head-actions">
+        <button class="btn" onclick="closeBackupCleanupConfirm()">取消</button>
+        <button class="btn danger" onclick="submitBackupCleanup()"><svg class="icon"><use href="#i-trash"/></svg>确认删除</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- ===== 重启服务确认 ===== -->
 <div id="restartModal" class="modal hidden">
   <div class="modal-backdrop" onclick="closeRestartModal()"></div>
@@ -1572,6 +1677,17 @@
       <div class="notice warn">
         <span class="notice-icon"><svg class="icon"><use href="#i-alert"/></svg></span>
         <div>重启会中断正在进行的聊天与任务执行。页面会自动等待新服务就绪，通常只需几秒钟。</div>
+      </div>
+      <div class="restart-running" id="restartRunning">
+        <div class="rr-head">
+          <span class="rr-title">执行状态检查</span>
+          <span class="rr-badge" id="rrBadge">正在检测…</span>
+        </div>
+        <div class="rr-stats">
+          <div class="rr-stat"><span class="rr-num" id="rrChatNum">—</span><span class="rr-label">运行中的对话任务</span></div>
+          <div class="rr-stat"><span class="rr-num" id="rrAutoNum">—</span><span class="rr-label">运行中的自动任务</span></div>
+        </div>
+        <div class="rr-detail hidden" id="rrDetail"></div>
       </div>
       <div class="kv-grid" style="margin-top:14px">
         <div class="kv"><span class="k">当前进程</span><b class="v" id="restartPid">—</b></div>

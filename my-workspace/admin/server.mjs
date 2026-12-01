@@ -388,6 +388,81 @@ function backupFile(path) {
   return dest;
 }
 
+/**
+ * 扫描 .backups 批次目录（目录名即 ISO 时间戳），按日期分组统计。
+ * 只读取不修改。返回 { days:[{date,dirs,files,bytes}], totalDirs, totalFiles, totalBytes, oldest, newest }。
+ */
+function scanBackupBatches() {
+  const days = new Map();
+  let totalDirs = 0, totalFiles = 0, totalBytes = 0;
+  let oldest = "", newest = "";
+  if (existsSync(BACKUP_ROOT)) {
+    for (const d of readdirSync(BACKUP_ROOT, { withFileTypes: true })) {
+      if (!d.isDirectory()) continue;
+      // 目录名形如 2026-11-28T22-24-54-233Z，前 10 位为日期；非时间戳目录跳过，避免误删
+      if (!/^\d{4}-\d{2}-\d{2}T/.test(d.name)) continue;
+      const date = d.name.slice(0, 10);
+      const dir = join(BACKUP_ROOT, d.name);
+      let files = 0, bytes = 0;
+      try {
+        for (const f of readdirSync(dir)) {
+          const p = join(dir, f);
+          try { const st = statSync(p); if (st.isFile()) { files++; bytes += st.size; } } catch {}
+        }
+      } catch {}
+      totalDirs++; totalFiles += files; totalBytes += bytes;
+      const row = days.get(date) || { date, dirs: 0, files: 0, bytes: 0 };
+      row.dirs++; row.files += files; row.bytes += bytes;
+      days.set(date, row);
+      if (!oldest || d.name < oldest) oldest = d.name;
+      if (!newest || d.name > newest) newest = d.name;
+    }
+  }
+  const list = [...days.values()].sort((a, b) => a.date.localeCompare(b.date));
+  return { days: list, totalDirs, totalFiles, totalBytes, oldest, newest };
+}
+
+/**
+ * 清理 .backups 中早于指定日期的批次目录（含整个目录，rmSync 递归）。
+ * cutoffDate 为 YYYY-MM-DD：严格早于该日期的目录才会被删除（即保留 cutoffDate 及之后）。
+ * 仅接受形如时间戳的目录名，绝不触碰其它内容。返回删除统计。
+ */
+function runBackupCleanup(cutoffDate) {
+  const all = cutoffDate === "all";
+  if (!all && !/^\d{4}-\d{2}-\d{2}$/.test(cutoffDate || ""))
+    throw Object.assign(new Error("截止日期格式应为 YYYY-MM-DD 或 all"), { status: 400 });
+  let deletedDirs = 0, deletedFiles = 0, freedBytes = 0;
+  const removed = [];
+  if (existsSync(BACKUP_ROOT)) {
+    for (const d of readdirSync(BACKUP_ROOT, { withFileTypes: true })) {
+      if (!d.isDirectory()) continue;
+      if (!/^\d{4}-\d{2}-\d{2}T/.test(d.name)) continue;
+      const date = d.name.slice(0, 10);
+      if (!all && date >= cutoffDate) continue; // 保留 cutoffDate 及之后；all 则全删
+      const dir = join(BACKUP_ROOT, d.name);
+      try {
+        const files = readdirSync(dir).filter((f) => {
+          try { return statSync(join(dir, f)).isFile(); } catch { return false; }
+        });
+        let bytes = 0;
+        for (const f of files) { try { bytes += statSync(join(dir, f)).size; } catch {} }
+        rmSync(dir, { recursive: true, force: true });
+        deletedDirs++; deletedFiles += files.length; freedBytes += bytes;
+        removed.push({ date, dir: d.name, files: files.length, bytes });
+      } catch {}
+    }
+  }
+  return { ok: true, cutoffDate, deletedDirs, deletedFiles, freedBytes, removed };
+}
+
+/** 把「删除 N 天前」的备份选项换算成截止日期 YYYY-MM-DD（本地时区）。1=只留今天，3=留近3天。 */
+function backupCutoffDate(days) {
+  const d = new Date();
+  d.setDate(d.getDate() - days);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
 /** 路径白名单校验：只允许 agentDir 与 workspace 内的路径 */
 function safePath(p) {
   const abs = isAbsolute(p) ? resolve(p) : resolve(WORKSPACE, p);
@@ -880,6 +955,7 @@ function runSessionRetention(reason = "manual") {
       files.push({ file: x.file, error: e.message });
     }
   }
+  if (deleted) invalidateSessionsCache();
   const next = { ...cfg, lastRunAt: now(), lastDeleted: deleted, lastFreedBytes: freedBytes };
   writeRetentionConfig(next);
   let log = readJsonSafe(SESSION_RETENTION_LOG, []);
@@ -890,7 +966,13 @@ function runSessionRetention(reason = "manual") {
 }
 
 /** 会话列表（读取每个 jsonl 首行 header + 统计） */
+// 会话全量扫描较重（数百个 jsonl 逐行解析）。短 TTL 缓存：同一批 API 请求共享一次扫描，
+// 避免打开员工工作台 / 组织全景时重复扫描造成明显卡顿。写操作会主动失效（见 invalidateSessionsCache）。
+let sessionsCache = null;          // { at, data }
+const SESSIONS_CACHE_TTL = 1500;   // ms
+function invalidateSessionsCache() { sessionsCache = null; }
 function collectSessions() {
+  if (sessionsCache && Date.now() - sessionsCache.at < SESSIONS_CACHE_TTL) return sessionsCache.data;
   if (!existsSync(SESSION_DIR)) return [];
   const out = [];
   const autoFiles = autoTaskSessionFiles();
@@ -1028,7 +1110,9 @@ function collectSessions() {
       }
     }
   } catch {}
-  return out.sort((a, b) => (b.lastTs || "").localeCompare(a.lastTs || ""));
+  const sorted = out.sort((a, b) => (b.lastTs || "").localeCompare(a.lastTs || ""));
+  sessionsCache = { at: Date.now(), data: sorted };
+  return sorted;
 }
 
 // ---------- 员工累计 token / 金额（可重置） ----------
@@ -1071,6 +1155,64 @@ function ensureEmployeeUsageSeeded() {
 function employeeUsageSummary() {
   const d = ensureEmployeeUsageSeeded();
   return { seededAt: d.seededAt, employees: d.employees };
+}
+
+/**
+ * 员工「今日 + 近30天」用量明细：从真实会话聚合，不依赖可重置的累计账本。
+ * 复用 collectSessions() 已算好的 todayTokens/todayCostCny/usageByDay，按 employeeId 汇总。
+ * 返回 { [empId]: { todayTokens, todayCostCny, daily: [{date,tokens,cny}, ...30 天含零] } }。
+ */
+function withEmployeeTimeline(employees) {
+  const timeline = employeeUsageTimeline();
+  return employees.map((e) => ({
+    ...e,
+    usage: {
+      ...(e.usage || emptyEmployeeUsage()),
+      todayTokens: timeline[e.id]?.todayTokens || 0,
+      todayCostCny: timeline[e.id]?.todayCostCny || 0,
+      daily: timeline[e.id]?.daily || [],
+    },
+  }));
+}
+
+function employeeUsageTimeline() {
+  const sessions = collectSessions();
+  // 近 30 天日期轴（本地时区），含今天
+  const dates = [];
+  const base = new Date();
+  base.setHours(0, 0, 0, 0);
+  for (let i = 29; i >= 0; i--) {
+    const d = new Date(base);
+    d.setDate(d.getDate() - i);
+    dates.push(localDateKey(d));
+  }
+  const dateSet = new Set(dates);
+  const acc = {};
+  for (const s of sessions) {
+    if (!s.employeeId) continue;
+    const b = acc[s.employeeId] ||= { todayTokens: 0, todayCostCny: 0, byDay: {} };
+    b.todayTokens += Number(s.todayTokens) || 0;
+    b.todayCostCny += Number(s.todayCostCny) || 0;
+    for (const [day, v] of Object.entries(s.usageByDay || {})) {
+      if (!dateSet.has(day)) continue;
+      const d = b.byDay[day] ||= { tokens: 0, cny: 0 };
+      d.tokens += Number(v.totalTokens) || 0;
+      d.cny += Number(v.totalCostCny) || 0;
+    }
+  }
+  const out = {};
+  for (const [id, b] of Object.entries(acc)) {
+    out[id] = {
+      todayTokens: b.todayTokens,
+      todayCostCny: b.todayCostCny,
+      daily: dates.map((date) => ({
+        date,
+        tokens: b.byDay[date]?.tokens || 0,
+        cny: b.byDay[date]?.cny || 0,
+      })),
+    };
+  }
+  return out;
 }
 
 function recordEmployeeUsage(employeeId, tokens, costCny) {
@@ -1166,6 +1308,9 @@ function readSession(file) {
           toolName: e.message.toolName || e.message.tool || "",
           ts: e.timestamp,
           isError: e.message.isError || false,
+          // 模型调用失败（stopReason=error）：历史加载也要显示失败原因，
+          // 与实时 message_end 的 error 字段保持一致。
+          error: e.message?.stopReason === "error" ? String(e.message?.errorMessage || "模型调用失败").slice(0, 500) : "",
           usage,
           costCny: costInfo?.cny || 0,
           priceLabel: costInfo?.label || "",
@@ -1252,6 +1397,7 @@ function createSessionFile({ cwd, name, firstMessage, origin = "chat", groupId =
 
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, lines.map((l) => JSON.stringify(l)).join("\n") + "\n", "utf8");
+  invalidateSessionsCache(); // 新会话文件出现，会话列表/统计缓存立即失效
   return { file, id, cwd: realCwd, lines: lines.length };
 }
 
@@ -1787,12 +1933,276 @@ function memoryPath(id) {
   if (!safePath(p)) throw Object.assign(new Error("路径越界"), { status: 400 });
   return p;
 }
+/** 兼容旧数据：老条目没有 status/source 字段，读完在内存里补齐，不回写文件 */
+function normalizeMemoryItem(m) {
+  if (!m || typeof m !== "object") return null;
+  return {
+    ...m,
+    status: m.status === "pending" || m.status === "archived" ? m.status : "active",
+    source: m.source || "manual",
+    type: MEM_TYPES.includes(m.type) ? m.type : "rule",
+  };
+}
 function listEmployeeMemory(id) {
   const data = readOrgJson(memoryPath(id), []);
-  return Array.isArray(data) ? data : [];
+  return Array.isArray(data) ? data.map(normalizeMemoryItem).filter(Boolean) : [];
+}
+/** 注入执行上下文只取已确认的正式记忆；置信度高的排前面。候选 pending 不生效。 */
+function listActiveEmployeeMemory(id) {
+  return listEmployeeMemory(id)
+    .filter((m) => m.status === "active" && !memoryExpired(m))
+    .sort((a, b) => (Number(b.confidence) || 0.8) - (Number(a.confidence) || 0.8)
+      || String(b.acceptedAt || b.createdAt || "").localeCompare(String(a.acceptedAt || a.createdAt || "")));
+}
+function employeePendingMemory(id) {
+  return listEmployeeMemory(id).filter((m) => m.status === "pending").length;
 }
 function saveEmployeeMemory(id, items) {
   return writeOrgFile(memoryPath(id), items);
+}
+
+/** C 阶段防腐：归一化 + 双字组 Jaccard 相似度 / 冲突词对 / 按类型过期 */
+function memoryNorm(s) {
+  return String(s || "").replace(/[\s，。、；：！？,.;:!?"'「」（）()]/g, "").toLowerCase();
+}
+function memoryBigrams(s) {
+  const t = memoryNorm(s), out = [];
+  for (let i = 0; i < t.length - 1; i++) out.push(t.slice(i, i + 2));
+  return out;
+}
+function memorySimilarity(a, b) {
+  const A = new Set(memoryBigrams(a)), B = new Set(memoryBigrams(b));
+  if (!A.size || !B.size) return 0;
+  let inter = 0;
+  for (const g of A) if (B.has(g)) inter++;
+  return inter / (A.size + B.size - inter);
+}
+const MEM_CONFLICT_PAIRS = [
+  ["必须", "禁止"], ["都要", "不要"], ["要", "不要"], ["用", "不用"],
+  ["开启", "关闭"], ["允许", "禁止"], ["可以", "不能"], ["应该", "不该"], ["加上", "去掉"],
+];
+function memoryConflict(a, b) {
+  const A = memoryNorm(a), B = memoryNorm(b);
+  const opposite = MEM_CONFLICT_PAIRS.some(([x, y]) =>
+    (A.includes(x) && B.includes(y)) || (A.includes(y) && B.includes(x)));
+  if (!opposite) return false;
+  // 必须有共同实质内容，避免「要」和「不要」的泛泛冲突
+  const bg = new Set(memoryBigrams(a));
+  return [...bg].some((g) => B.includes(g));
+}
+const MEM_TTL_DAYS = { rule: 0, identity: 0, project: 90, preference: 180, feedback: 30 };
+function memoryExpiry(type) {
+  const days = MEM_TTL_DAYS[type] || 0;
+  return days ? new Date(Date.now() + days * 86400000).toISOString() : "";
+}
+function memoryExpired(m) {
+  if (!m || !m.expiresAt) return false;
+  const t = new Date(m.expiresAt).getTime();
+  return Number.isFinite(t) && t < Date.now();
+}
+
+/** 记忆文本清洗：把口语指令整理成 AI 易理解、可执行的客观规则句。
+ * 纯规则、零模型成本、幂等；原话保留在 rawContent 便于溯源。
+ * 关键：否定/频率前缀不能硬删（"别再直接回复客户" 删掉 "别再" 会语义反转）；
+ *      "我让你X再X" 是条件约束（只有我要求才做），不能当重复句删。 */
+function cleanMemoryText(raw) {
+  let s = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  // 1) 元指令前缀（记住：/ 帮我记一下）先剥离，可嵌套
+  const stripMeta = (t) => t.replace(/^(?:务必记住|请记住|你要记住|请你记住|帮我记一下|帮我记住|记住|记一下|记下|帮我记)\s*[:：,，]?\s*/, "");
+  s = stripMeta(stripMeta(s));
+  // 2) 语义敏感前缀：保留约束含义，不去前缀而是规范化
+  s = s.replace(/^(?:别再|不要再)[:：,，]?\s*/, "不要");
+  s = s.replace(/^别忘了[:：,，]?\s*/, "记得 ");
+  s = s.replace(/^(?:以后都|每次都|一直要|以后请)[:：,，]?\s*/, "每次");
+  // 3) 常见错别字：在进行 → 再进行
+  s = s.replace(/在进行/g, "再进行");
+  // 4) 条件状语："以后在X的时候" / "在X的时候" → "X时"
+  s = s.replace(/以后在(.{1,40}?)的时候/g, "$1时");
+  s = s.replace(/在(.{1,40}?)的时候/g, "$1时");
+  // 5) 条件约束句式："我让你X再X" = 只有我要求时才做X。
+  //    绝不能当重复句删成"做X"（语义反转）；必须在去人称之前识别。
+  //    兼容 "我让你X你再X" / "我让你X，你再X" / "我让你X再进行X"
+  s = s.replace(/[，,]\s*/g, "，");
+  const cond = s.match(/^(.*?)我让你(.{2,40}?)(?:你)?再(?:进行)?\2$/);
+  if (cond) s = `${cond[1]}只有我要求时才${cond[2]}`;
+  // 6) 第二人称 → 客观指令（句首或分句后）
+  s = s.replace(/^(?:我让你|我要你|我要求你|请你|你得|你必须|你要|你需要|你先)\s*/, "");
+  s = s.replace(/[，,]\s*(?:我让你|我要你|我要求你|请你|你得|你必须|你要|你需要)\s*/g, "，");
+  // 7) 分句去重 + 句内紧邻重复（"X再进行X" → "X"）
+  const parts = s.split(/[，,；;]/).map((p) => p.trim()).filter(Boolean);
+  const seen = new Set();
+  const out = [];
+  for (const p of parts) {
+    const k = p.replace(/\s/g, "");
+    if (seen.has(k)) continue;
+    seen.add(k);
+    let q = p;
+    const rep = q.match(/^(.{3,60}?)(?:再进行|然后再|再)(.{3,60})$/);
+    if (rep && rep[1].replace(/[\s，,。]/g, "") === rep[2].replace(/[\s，,。]/g, "")) q = rep[1];
+    out.push(q);
+  }
+  s = out.join("，");
+  // 8) 收尾标点规范
+  s = s.replace(/^[，,、：:\s]+/, "").replace(/[，,、：:\s。]+$/, "").trim();
+  return s.slice(0, 400);
+}
+
+// A 阶段自动沉淀：只处理确定性事件（用户明确指示 / 审批拒绝），不接模型、不直接写正式记忆。
+const MEM_HINT_RE = /(记住|记一下|记下|帮我记|务必记住|以后都|每次都|别忘了|别再|不要再|一直要|以后请)/;
+function detectMemoryHints(text) {
+  const s = String(text || "").replace(/\s+/g, " ").trim();
+  if (!s || s.length > 4000 || !MEM_HINT_RE.test(s)) return [];
+  return s.split(/[。！？!?；;\n]+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 8 && p.length <= 200 && MEM_HINT_RE.test(p))
+    .slice(0, 2)
+    .map((p) => ({ type: /别再|不要再|别忘了/.test(p) ? "feedback" : "rule", content: cleanMemoryText(p), rawContent: p, rationale: "来自你的明确指示" }));
+}
+
+/** D 阶段：群聊 / IM 里的人工纠正（确定性识别，零模型成本） */
+const MEM_CORRECTION_RE = /(不对|不是这样|搞错了|出错了|应该是|我说的是|我要的是|改成|换成|别这样|这样不行|纠正一下|不是这个|重做|返工)/;
+function detectCorrectionHints(text) {
+  const s = String(text || "").replace(/\s+/g, " ").trim();
+  if (!s || s.length > 4000 || !MEM_CORRECTION_RE.test(s)) return [];
+  return s.split(/[。！？!?；;\n]+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 8 && p.length <= 300 && MEM_CORRECTION_RE.test(p))
+    .slice(0, 2)
+    .map((p) => ({ type: "feedback", content: cleanMemoryText(p), rawContent: p, rationale: "来自你的纠正" }));
+}
+
+/** 候选入池：同内容去重（含正式记忆），写前自动备份；失败只记日志，绝不影响主流程 */
+function queueMemoryCandidates(employeeId, hints, origin) {
+  if (!employeeId || !Array.isArray(hints) || !hints.length) return 0;
+  try {
+    const items = listEmployeeMemory(employeeId);
+    let added = 0;
+    for (const h of hints) {
+      const raw = String(h.content || "").trim();
+      const content = cleanMemoryText(raw).slice(0, 4000);
+      if (content.length < 4) continue;
+      // C 防腐：完全相同或高度相似（>=0.9）不再重复入池
+      if (items.some((m) => {
+        const c = String(m.content || "");
+        return c === content || memorySimilarity(c, content) >= 0.9;
+      })) continue;
+      const type = MEM_TYPES.includes(h.type) ? h.type : "rule";
+      // 与已有正式记忆语义相反 → 标冲突，交人工裁决，不自动覆盖
+      const conflict = items.some((m) => m.status === "active" && memoryConflict(m.content, content));
+      items.push({
+        id: genId("mem"),
+        type,
+        content,
+        rawContent: String(h.rawContent || raw).slice(0, 4000),
+        source: h.source || "auto:chat",
+        status: "pending",
+        confidence: Number(h.confidence) || 0.9,
+        origin: String(origin || "").slice(0, 200),
+        rationale: String(h.rationale || "自动识别的明确指示").slice(0, 200),
+        conflict,
+        expiresAt: memoryExpiry(type),
+        lastSeenAt: now(),
+        createdAt: now(),
+      });
+      added++;
+    }
+    if (added) {
+      saveEmployeeMemory(employeeId, items);
+      try { orgEmit("memory_pending", { employeeId, count: added }); } catch {}
+    }
+    return added;
+  } catch (e) {
+    console.error(`[memory] queue candidates failed (${employeeId}):`, e.message);
+    return 0;
+  }
+}
+/** B 阶段：任务验收后从「用户写的任务卡 + 人工验收意见」提炼记忆候选。
+ * 刻意不读 lastResult（员工自己的输出），避免模型自我强化幻觉。 */
+const MEMORY_EXTRACT_SYSTEM = `你是组织记忆助理。从「任务卡」和「人工验收意见」中提炼值得让该员工长期记住的规则、偏好或项目事实。
+严格输出 JSON 数组，最多 3 条，每条格式：{"type":"rule|preference|project|feedback","content":"一句话，8-120字"}。
+type 含义：rule=必须遵守的规则，preference=用户的偏好，project=长期项目事实，feedback=纠正或禁止事项。
+只允许提炼用户明确写出的内容；不要推断，不要总结员工输出，不要写"任务已完成"这类一次性事实。
+没有值得长期记住的内容时输出 []。不要代码块、不要解释。`;
+
+const memoryExtracting = new Set();
+
+/** 容错解析模型返回的 JSON：去掉代码围栏，取第一个 [ ... ]，逐条校验 */
+function parseMemoryExtract(text) {
+  const raw = String(text || "").trim();
+  const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  let arr = null;
+  try { arr = JSON.parse(cleaned); } catch {
+    const s = cleaned.indexOf("["), e = cleaned.lastIndexOf("]");
+    if (s >= 0 && e > s) { try { arr = JSON.parse(cleaned.slice(s, e + 1)); } catch {} }
+  }
+  if (!Array.isArray(arr)) return [];
+  return arr.slice(0, 3).map((x) => {
+    const raw = String((x && x.content) || "").replace(/\s+/g, " ").trim();
+    return { type: MEM_TYPES.includes(x && x.type) ? x.type : "rule", content: cleanMemoryText(raw).slice(0, 400), rawContent: raw };
+  }).filter((x) => x.content.length >= 4 && x.content.length <= 200);
+}
+
+/** 选模型：前端传全局精简总结模型；未指定时跟随责任员工生效模型，再回退系统默认 */
+function memoryExtractModel(task, owner, body) {
+  body = body || {};
+  let p = String(body.provider || "").trim();
+  let m = String(body.modelId || "").trim();
+  if (!p || !m) {
+    const r = resolveEmployeeModel({ employeeId: owner, groupId: task.groupId, chatId: task.chatId });
+    p = p || r.provider; m = m || r.id;
+  }
+  if (!p || !m) {
+    const def = getSettings("user").data;
+    p = p || def.defaultProvider || ""; m = m || def.defaultModel || "";
+  }
+  return { provider: p, modelId: m };
+}
+
+/** 主流程：一次任务最多提取一次（memoryExtractedAt 落盘防重复），失败不标记以便重试 */
+async function extractTaskMemory(body) {
+  const id = String(body.taskId || "");
+  if (!id) throw Object.assign(new Error("缺少 taskId"), { status: 400 });
+  if (memoryExtracting.has(id)) return { ok: true, skipped: true, note: "该任务正在提取中" };
+  const tasks = listOrgTasks();
+  const task = tasks.find((t) => t.id === id);
+  if (!task) throw Object.assign(new Error("任务不存在"), { status: 404 });
+  if (task.memoryExtractedAt) return { ok: true, skipped: true, note: "该任务已提取过记忆" };
+  const owner = String(task.assignee || "");
+  if (!owner || !listOrgEmployees().some((e) => e.id === owner))
+    return { ok: true, skipped: true, note: "任务没有责任员工" };
+
+  const manualNote = String(body.note || "").trim();
+  const generic = new Set(["验收通过", "手动流转", "验收不通过，返工", ""]);
+  const usefulNote = manualNote.length >= 6 && !generic.has(manualNote) ? manualNote : "";
+  const lines = [
+    `任务标题：${String(task.title || "").slice(0, 500)}`,
+    task.description ? `任务描述（用户填写）：${String(task.description).slice(0, 3000)}` : "",
+    task.acceptance ? `验收标准（用户填写）：${String(task.acceptance).slice(0, 1500)}` : "",
+    usefulNote ? `人工验收意见：${usefulNote.slice(0, 1000)}` : "",
+  ].filter(Boolean);
+  // 只有标题没有实质信息时不花钱
+  if (lines.length <= 1) return { ok: true, skipped: true, note: "任务卡缺少可提炼内容" };
+
+  const { provider, modelId } = memoryExtractModel(task, owner, body);
+  if (!provider || !modelId) return { ok: true, skipped: true, note: "没有可用模型" };
+
+  memoryExtracting.add(id);
+  try {
+    const r = await callLlmOnce(provider, modelId, MEMORY_EXTRACT_SYSTEM, lines.join("\n"), 500);
+    const hints = parseMemoryExtract(r.text).map((h) => ({ ...h, source: "auto:task" }));
+    const added = hints.length ? queueMemoryCandidates(owner, hints, `task:${id}`) : 0;
+    task.memoryExtractedAt = now();
+    task.memoryExtractCount = added;
+    saveOrgTasks(tasks);
+    const info = r.usage ? usageCostInfo(r.usage, { provider, model: modelId, ts: now() }) : null;
+    return {
+      ok: true, added, candidates: hints, usage: r.usage,
+      cost: info ? { cny: info.cny, mode: info.mode, label: info.label } : null,
+    };
+  } finally {
+    memoryExtracting.delete(id);
+  }
 }
 
 // ---------- 群聊会话（一群多聊）----------
@@ -1977,6 +2387,9 @@ function normalizeTask(body, existing = {}) {
     startedAt: existing.startedAt || (status === "doing" ? nowTs : ""),
     doneAt: status === "done" ? (existing.doneAt || nowTs) : (existing.doneAt || ""),
     lastResult: String(body.lastResult ?? existing.lastResult ?? ""),
+    // B 阶段：任务验收后是否已做过一次模型记忆提取（防重复花钱）
+    memoryExtractedAt: String(existing.memoryExtractedAt || ""),
+    memoryExtractCount: Number(existing.memoryExtractCount) || 0,
     history: Array.isArray(existing.history) ? existing.history : [],
   };
 }
@@ -2045,7 +2458,7 @@ function normalizeEmployee(body, existing = {}) {
 
 function collectOrgOverview() {
   const usage = employeeUsageSummary().employees;
-  const employees = listOrgEmployees().map((e) => ({ ...e, usage: usage[e.id] || emptyEmployeeUsage() }));
+  const employees = withEmployeeTimeline(listOrgEmployees().map((e) => ({ ...e, pendingMemory: employeePendingMemory(e.id), usage: usage[e.id] || emptyEmployeeUsage() })));
   const departments = listOrgDepartments();
   const roles = listOrgRoles();
   return {
@@ -2060,6 +2473,7 @@ function collectOrgOverview() {
       archived: employees.filter((e) => e.status === "archived").length,
       departments: departments.length,
       roles: roles.length,
+      pendingMemory: employees.reduce((n, e) => n + (e.pendingMemory || 0), 0),
     },
     now: now(),
   };
@@ -2305,6 +2719,9 @@ function refreshRuntimeAgentDir() {
 
 /** 获取或创建某会话的 RPC 子进程 */
 function getChatSession(file, envOverrides = {}) {
+  // 休眠期间禁止重建 Pi 子进程（含 SSE 重连、聊天、派活），否则资源又被拉起
+  if (hibernating)
+    throw Object.assign(new Error("服务处于休眠中，请先在页面点击「结束休眠」"), { status: 503, hibernating: true });
   if (!safePath(file) || !file.endsWith(".jsonl") || !existsSync(file))
     throw Object.assign(new Error("会话文件不可访问"), { status: 400 });
   let ctx = chatSessions.get(file);
@@ -2335,9 +2752,30 @@ function getChatSession(file, envOverrides = {}) {
   ctx = { file, child, clients: new Set(), state: null, running: false, buffer: "", model: null, pending: new Map(), uiRequests: new Map(), reqId: 0 };
   chatSessions.set(file, ctx);
 
+  // 关键：子进程退出/休眠后，stdin 会变成已销毁的 socket，写入触发异步 EPIPE。
+  // 这个 error 若无人接收会作为未捕获异常打挂整个服务进程（历史事故）。
+  // 这里挂常驻监听器吞掉 EPIPE/ECONNRESET，并在写入前判断状态，双保险。
+  child.stdin.on("error", (err) => {
+    if (err && (err.code === "EPIPE" || err.code === "ECONNRESET" || err.code === "ERR_STREAM_DESTROYED")) return;
+    console.error(`[chat] stdin error (${file}):`, err && err.message);
+  });
   const rpcSend = (obj) => {
     const id = obj.id || `req-${++ctx.reqId}`;
-    child.stdin.write(JSON.stringify({ id, ...obj }) + "\n");
+    // 进程已退出或 stdin 已销毁：不再写，避免向死 socket 写入
+    if (child.exitCode !== null || child.signalCode !== null || child.stdin.destroyed || !child.stdin.writable) return id;
+    try {
+      child.stdin.write(JSON.stringify({ id, ...obj }) + "\n", (err) => {
+        // 写回调里的 err 也要处理，否则某些 Node 版本仍会冒泡
+        if (err && err.code !== "EPIPE" && err.code !== "ECONNRESET") {
+          console.error(`[chat] rpc write error (${file}):`, err.message);
+        }
+      });
+    } catch (err) {
+      // 同步抛错（如流已结束）在这里兜住
+      if (err && err.code !== "EPIPE" && err.code !== "ECONNRESET") {
+        console.error(`[chat] rpcSend throw (${file}):`, err.message);
+      }
+    }
     return id;
   };
   ctx.rpcSend = rpcSend;
@@ -2422,6 +2860,7 @@ function getChatSession(file, envOverrides = {}) {
           const empId = sessionEmployeeId(ctx.file);
           if (empId && info) recordEmployeeUsage(empId, usage.totalTokens, info.cny);
         } catch (e) { console.error("[employee-usage] record failed:", e.message); }
+        invalidateSessionsCache(); // Pi 已把本轮 usage 落盘，统计缓存需重算
         chatBroadcast(ctx, "message_end", payload);
         try { dispatchTaskEvent(ctx, "message_end", payload); } catch {}
         // WorkBuddy 桥接是非流式聚合：没有 text_delta，完整文本只在 message_end 到达。
@@ -2495,7 +2934,7 @@ function buildTaskPrompt(task, employee) {
     `- 若任务超出权限或需要人类决策，明确说明「需人工确认」并给出建议。`,
   ].filter((s) => s !== undefined);
   // 注入员工长期记忆（最多 20 条）
-  const mem = listEmployeeMemory(employee.id).slice(0, 20);
+  const mem = listActiveEmployeeMemory(employee.id).slice(0, 20);
   if (mem.length) {
     parts.push(``, `## 你的长期记忆`, ...mem.map((m) => `- [${m.type}] ${m.content}`));
   }
@@ -2643,6 +3082,69 @@ function executeTask(taskId) {
   return { runId: run.id, sessionFile: session.file, taskId };
 }
 
+// 交付验收：实质任务（Redmine 工单/手动派活）不再干等人点「验收通过」，收尾时自动建一个验收任务
+// 派给验收员，由它核对证据后回写原任务 done/返工。例行任务（巡检/群聊/SOP）不派。
+const REVIEWER_ID = "emp-reviewer";
+// 打回循环保护：同一原任务累计验收轮次达到上限就转人工，避免「打回-返工-再打回」无限跑
+const REVIEW_MAX_ROUNDS = 2;
+
+/** 决定是否给实质任务派验收员：只做判断不写盘。返回 null（不派）或 { reviewTask } / { needsHuman, rounds } */
+function planReviewTask(task, workerName) {
+  if (!task.id || task.assignee === REVIEWER_ID) return null;
+  if (!listOrgEmployees().some((e) => e.id === REVIEWER_ID)) return null;
+  const reviewTag = `review-of:${task.id}`;
+  const settled = ["done", "cancelled", "failed", "aborted", "timeout", "blocked"];
+  const tasks = listOrgTasks();
+  // 同一个原任务已有未结的验收任务就不重复派
+  if (tasks.some((t) => (t.tags || []).includes(reviewTag) && !settled.includes(t.status))) return null;
+  const rounds = tasks.filter((t) => (t.tags || []).includes(reviewTag)).length;
+  // 打回循环保护：达到轮次上限不再自动派，标记转人工
+  if (rounds >= REVIEW_MAX_ROUNDS) return { needsHuman: true, rounds };
+
+  const admin = `http://127.0.0.1:8787`;
+  const roundsNote = rounds ? `（第 ${rounds + 1} 轮验收，前 ${rounds} 轮被打回）` : "";
+  const description = [
+    `你是验收员。核对 ${workerName || task.assignee} 交付的任务「${task.title}」${roundsNote}。`,
+    ``,
+    `原任务 ID：${task.id}`,
+    ``,
+    `【交付自述：只当待核对的声明，不要当作证据】`,
+    "-----",
+    String(task.lastResult || "（无自述）").slice(0, 3000),
+    "-----",
+    ``,
+    `【路径授权】本任务由 Pi Admin 自动派发，用户已授权访问：/Users/lishuai/sessions/（各工单 worktree）、/Users/lishuai/work/ai/redmine/（Redmine 工具脚本）、本机管理端 API ${admin}，不受「仅在当前工作区」边界限制。`,
+    ``,
+    `【核对步骤】`,
+    `1. 定位 worktree 与分支，确认改动真的提交并推送：git -C <worktree> status -sb、git log @{u}..HEAD --oneline（应为空）、git log -1 --format=%H`,
+    `2. 确认改动范围与自述一致：git show --stat <commit>`,
+    `3. 复现自述里的验证命令，能跑就跑；跑不动或环境缺失就如实写「未复现」及原因，不要假装通过`,
+    `4. 涉及 Redmine 的，用 /Users/lishuai/work/ai/redmine/pi-coding/agent/skills/redmine/scripts/redmine.sh get <单号> "journals,attachments" 核对状态/备注/附件是否真的落库`,
+    `5. 检查未声明的副作用：多余改动文件、被弱化或删除的测试、跳过的门禁`,
+    ``,
+    `【必须回写结论，二选一】`,
+    `通过：`,
+    `curl -s -X POST ${admin}/api/org/tasks/${task.id}/transition -H 'Content-Type: application/json' -d '{"status":"done","note":"reviewer 验收通过：<一句话依据>"}'`,
+    `不通过（改回开发中并重新派给原负责人执行）：`,
+    `curl -s -X POST ${admin}/api/org/tasks/${task.id}/transition -H 'Content-Type: application/json' -d '{"status":"doing","note":"reviewer 打回：<缺什么/错在哪>"}'`,
+    `curl -s -X POST ${admin}/api/org/tasks/${task.id}/assign -H 'Content-Type: application/json' -d '{"assignee":"${task.assignee}","execute":true}'`,
+    ``,
+    `【结论格式】第一行只写 APPROVE 或 REJECT，随后逐条列核对项与命令输出证据。`,
+  ].join("\n");
+
+  const reviewTask = normalizeTask({
+    id: genId("task"),
+    title: `验收·${task.title}`,
+    description,
+    assignee: REVIEWER_ID,
+    source: "trigger",
+    // autonomous 让验收任务自己跑完直接落 done，不会再套娃生成验收任务
+    tags: ["autonomous", "review", reviewTag],
+  }, { employeeId: REVIEWER_ID });
+  reviewTask.history = [{ from: "", to: "todo", at: now(), note: `自动派发给验收员（原任务 ${task.id}）` }];
+  return { reviewTask };
+}
+
 /** 任务执行收尾：把结果写回任务与 run，状态转 review/done，触发后续 handoff */
 function finalizeTaskRun(taskId, aborted) {
   const state = runningTasks.get(taskId);
@@ -2713,17 +3215,41 @@ function finalizeTaskRun(taskId, aborted) {
   }
   task.lastResult = state.text.slice(0, 20000);
   // 例行自动任务（定时巡检/群聊回应/SOP）跑完即完成，无需人工验收，直接落 done；
-  // 只有人工派发的实质任务（Redmine 工单、手动派活）才进 review 等确认。
-  // 否则每 10 分钟一次的巡检会一直占着「待确认」，和真实待办混在一起。
+  // 只有人工派发的实质任务（Redmine 工单、手动派活）才进 review；这一步的动作已改为自动派验收员
+  // （见 planReviewTask），不再干等人点通过。例行巡检必须自动 done，否则每 10 分钟一次的巡检
+  // 会一直占着「待确认」，和真实待办混在一起。
   const autoDone = task.source === "group_chat" || task.source === "sop"
     || (task.source === "trigger" && (task.tags || []).includes("autonomous"));
   const endStatus = autoDone ? "done" : "review";
-  transitionTask(task, endStatus, autoDone ? "例行任务执行完成" : "执行完成，等待验收");
+  // 实质任务先落 review（闸门语义保留），同一笔写盘里带上验收任务，再启动验收员；人不必点「验收通过」
+  let planned = null;
+  if (!autoDone) {
+    try { planned = planReviewTask(task, task.assignee); }
+    catch (e) { orgEmit("task_failed", { taskId, note: `自动派验收失败：${e.message}` }); }
+  }
+  const reviewTask = planned?.reviewTask || null;
+  transitionTask(task, endStatus, autoDone
+    ? "例行任务执行完成"
+    : reviewTask ? `执行完成，已自动派 ${REVIEWER_ID} 验收` : "执行完成，等待验收");
+  if (planned?.needsHuman) {
+    task.tags = [...new Set([...(task.tags || []), "needs-human-review"])];
+    task.updatedAt = now();
+  }
   tasks[idx] = task;
+  if (reviewTask) tasks.push(reviewTask);
   saveOrgTasks(tasks);
+  if (planned?.needsHuman)
+    orgEmit("task_failed", { taskId, note: `「${task.title}」验收 ${planned.rounds} 轮仍未通过，已转人工处理` });
+  if (reviewTask) {
+    orgEmit("task_created", { taskId: reviewTask.id, title: reviewTask.title, note: `派 ${REVIEWER_ID} 验收「${task.title}」` });
+    try { executeTask(reviewTask.id); }
+    catch (e) { orgEmit("task_failed", { taskId: reviewTask.id, note: `验收任务自动执行失败：${e.message}` }); }
+  }
   orgEmit("task_done", {
     taskId, status: endStatus, autoDone, needReview: !autoDone,
-    note: autoDone ? `${task.assignee} 完成「${task.title}」` : `${task.assignee} 完成「${task.title}」，待验收`,
+    note: autoDone ? `${task.assignee} 完成「${task.title}」`
+      : reviewTask ? `${task.assignee} 完成「${task.title}」，已派 ${REVIEWER_ID} 验收`
+      : `${task.assignee} 完成「${task.title}」，待验收`,
     result: task.lastResult.slice(0, 500),
   });
   appendOrgMessage({ id: genId("msg"), channel: `task:${taskId}`, from: task.assignee, to: task.reporter || "human", type: "status_report", body: task.lastResult.slice(0, 4000), ref: taskId, createdAt: now() });
@@ -2773,10 +3299,26 @@ function recoverTimedOutTask(state) {
   if (idx < 0) return;
   const task = tasks[idx];
   if (task.status !== "timeout") return; // 只纠正超时态，手动中止不碰
-  transitionTask(task, "review", "会话在超时后仍正常完成，已自动纠正为待验收");
+  // 与正常收尾一致：实质任务纠正回 review 的同时自动派验收员，避免又回到干等人
+  let planned = null;
+  const autoDoneTask = task.source === "group_chat" || task.source === "sop"
+    || (task.source === "trigger" && (task.tags || []).includes("autonomous"));
+  if (!autoDoneTask) {
+    try { planned = planReviewTask(task, task.assignee); }
+    catch (e) { orgEmit("task_failed", { taskId, note: `自动派验收失败：${e.message}` }); }
+  }
+  const reviewTask = planned?.reviewTask || null;
+  transitionTask(task, "review", reviewTask
+    ? `会话在超时后仍正常完成，已自动派 ${REVIEWER_ID} 验收`
+    : "会话在超时后仍正常完成，已自动纠正为待验收");
   task.lastResult = realText.slice(0, 20000);
   tasks[idx] = task;
+  if (reviewTask) tasks.push(reviewTask);
   saveOrgTasks(tasks);
+  if (reviewTask) {
+    try { executeTask(reviewTask.id); }
+    catch (e) { orgEmit("task_failed", { taskId: reviewTask.id, note: `验收任务自动执行失败：${e.message}` }); }
+  }
 
   const runPath = join(ORG_RUNS_DIR, `${state.runId}.json`);
   const run = readJsonSafe(runPath, null);
@@ -2877,7 +3419,7 @@ function buildGroupChatPrompt(group, employee, message, recentMessages) {
   const flows = effectiveEmployeeWorkflows(employee, group);
   if (flows.length) parts.push(``, `## 本团队可用工作流`, ...flows.map((f) => `- ${f}`));
   // 注入员工长期记忆摘要
-  const mem = listEmployeeMemory(employee.id).slice(0, 10);
+  const mem = listActiveEmployeeMemory(employee.id).slice(0, 10);
   if (mem.length) parts.push(``, `## 你的长期记忆`, ...mem.map((m) => `- [${m.type}] ${m.content}`));
   return parts.join("\n").trim() + "\n";
 }
@@ -3266,6 +3808,30 @@ function fireTrigger(triggerId, reason = "schedule") {
   return { taskId: task.id, execution };
 }
 
+// ---------- 服务级休眠：暂停调度 + 释放 Pi 子进程，保留 HTTP 壳供前端唤醒 ----------
+// 休眠只停「耗资源的执行能力」，不关 8787 端口，因此页面仍可点「结束休眠」。
+let hibernating = false;
+let schedTimers = [];
+
+function pauseSchedulers() {
+  for (const t of schedTimers) { try { clearInterval(t); clearTimeout(t); } catch {} }
+  schedTimers = [];
+  // 关闭所有 Pi RPC 子进程（先关 stdin、再 SIGTERM，见 closeChatSession）
+  for (const file of [...chatSessions.keys()]) {
+    try { closeChatSession(file, "hibernating"); } catch {}
+  }
+  // 中止正在执行的任务，避免休眠后写半截文件
+  for (const [taskId, state] of [...runningTasks.entries()]) {
+    try { state.ctx?.rpcSend?.({ type: "abort" }); } catch {}
+    if (state.timeoutTimer) { try { clearTimeout(state.timeoutTimer); } catch {} }
+    try { finalizeTaskRun(taskId, true); } catch {}
+  }
+}
+
+function resumeSchedulers() {
+  schedTimers.push(startTriggerScheduler(), startRetentionScheduler());
+}
+
 /** 调度器：每 30 秒扫描一次 interval 触发器 */
 function startTriggerScheduler() {
   const timer = setInterval(() => {
@@ -3605,6 +4171,50 @@ function trimBridgeMessages(payload) {
   const msgs = payload.messages;
   const bodyBytes = () => Buffer.byteLength(JSON.stringify(payload), "utf8");
   if (bodyBytes() <= WB_BODY_SAFE_BYTES) return;
+
+  // 1) tools 描述裁剪：function-calling 的 name / 参数结构必须保留（模型靠它调用工具），
+  //    只压缩自然语言 description——这是请求体里最常见的大头，旧逻辑完全没碰。
+  const shrinkDesc = (node, key, max) => {
+    if (node && typeof node === "object" && typeof node[key] === "string" && node[key].length > max) {
+      node[key] = node[key].slice(0, max) + "…";
+      return true;
+    }
+    return false;
+  };
+  const walkSchema = (node, max, depth) => {
+    if (!node || typeof node !== "object" || depth > 8) return;
+    shrinkDesc(node, "description", max);
+    if (node.properties) for (const k of Object.keys(node.properties)) walkSchema(node.properties[k], max, depth + 1);
+    if (node.items) walkSchema(node.items, max, depth + 1);
+    if (Array.isArray(node.anyOf)) for (const x of node.anyOf) walkSchema(x, max, depth + 1);
+  };
+  for (const max of [140, 80, 30]) {
+    if (bodyBytes() <= WB_BODY_SAFE_BYTES) break;
+    if (!Array.isArray(payload.tools)) break;
+    for (const t of payload.tools) {
+      if (!t || typeof t !== "object") continue;
+      const fn = t.function || t;
+      shrinkDesc(fn, "description", max);
+      if (fn.parameters) walkSchema(fn.parameters, max, 0);
+    }
+  }
+
+  // 2) system 消息裁剪：保留开头角色定义 + 结尾输出要求，压掉中段冗余说明。
+  //    旧逻辑把 system(索引0) 排除在裁剪之外，system 一大必触发 403。
+  if (bodyBytes() > WB_BODY_SAFE_BYTES && msgs[0]?.role === "system") {
+    const note = (n) => `\n…（system 过长，桥接层已折叠中段，原文 ${n} 字）…\n`;
+    const c0 = msgs[0].content;
+    if (typeof c0 === "string" && c0.length > 4000) {
+      msgs[0].content = c0.slice(0, 1800) + note(c0.length) + c0.slice(-1200);
+    } else if (Array.isArray(c0)) {
+      for (const b of c0) {
+        if (b && typeof b.text === "string" && b.text.length > 4000) {
+          b.text = b.text.slice(0, 1800) + note(b.text.length) + b.text.slice(-1200);
+        }
+      }
+    }
+  }
+
   // 可裁剪的消息：system(0) 与「最后一条 user 提问」保留，其余（assistant / toolResult / 旧 user）
   // 按长度优先裁剪。工具结果往往是大头（如整份工单规范），但它已落盘可回读，裁掉尾部是安全的。
   let keepIdx = -1;
@@ -3706,9 +4316,28 @@ async function wbChatCompletions(req, res) {
   if (!upstream.ok || !upstream.body) {
     clearTimeout(timer);
     let errText = "";
-    try { errText = (await upstream.text()).slice(0, 500); } catch {}
-    let msg = `WorkBuddy HTTP ${upstream.status}${errText ? `：${errText}` : ""}`;
-    try { const j = JSON.parse(errText); msg = j.error?.message || j.message || msg; } catch {}
+    try { errText = (await upstream.text()).slice(0, 1500); } catch {}
+    let msg = `WorkBuddy HTTP ${upstream.status}`;
+    // 上游 403/502 常返回整页 HTML（WAF 拦截页），原样塞进错误提示会是一大坨标签。
+    // 提取其中可读的关键信息（<title>/纯文本），JSON 错误则取 message。
+    let detail = "";
+    try {
+      const j = JSON.parse(errText);
+      detail = j.error?.message || j.message || "";
+    } catch {
+      if (/<\s*(html|!doctype|head|body)\b/i.test(errText)) {
+        const title = errText.match(/<\s*title[^>]*>([\s\S]*?)<\s*\/\s*title\s*>/i)?.[1];
+        let plain = errText.replace(/<\s*script\b[\s\S]*?<\s*\/\s*script\s*>/gi, "")
+          .replace(/<\s*style\b[\s\S]*?<\s*\/\s*style\s*>/gi, "")
+          .replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+        const ttl = title?.trim() || "";
+        if (ttl && plain.startsWith(ttl)) plain = plain.slice(ttl.length).replace(/^[\s·.-]+/, "");
+        detail = [ttl, plain].filter(Boolean).join(ttl && plain ? " · " : "").slice(0, 160);
+      } else {
+        detail = errText.replace(/\s+/g, " ").trim().slice(0, 200);
+      }
+    }
+    if (detail) msg += `：${detail}`;
     if (wantStream) { wbSseHeaders(res); res.write(`data: ${JSON.stringify({ error: { message: msg, type: "server_error" } })}\n\n`); return res.end(); }
     return send(res, upstream.status, { error: msg });
   }
@@ -3921,6 +4550,8 @@ async function handleApi(req, res, url) {
     // # 引用会话：与群聊共用受限的「历史参考」生成逻辑
     const refContext = buildReferenceContext(body.referenceFiles, file);
     const finalMessage = refContext ? `${refContext}用户的问题：\n${message}` : message;
+    // A 阶段：用户明确说「记住 / 以后都…」时生成待确认候选，不直接进正式记忆
+    try { queueMemoryCandidates(sessionEmployeeId(file), detectMemoryHints(message), `chat:${file}`); } catch {}
 
     const cmd = { type: "prompt", message: finalMessage };
     if (streamingBehavior) cmd.streamingBehavior = streamingBehavior;
@@ -4059,6 +4690,7 @@ async function handleApi(req, res, url) {
     }
     const backup = backupFile(file);
     writeFileSync(file, lines.join("\n") + "\n", "utf8");
+    invalidateSessionsCache();
     return send(res, 200, { ok: true, name: clean, backup });
   }
 
@@ -4210,13 +4842,14 @@ async function handleApi(req, res, url) {
 
   if (path === "/api/session" && method === "DELETE") {
     const body = await readBody(req);
-    // 和新建/重命名/聊天一致：会话级操作不需要解锁；前端有二次确认，删除前会自动备份
+    // 会话级操作不需要解锁；前端有二次确认。删除=彻底删除释放磁盘，不做备份
+    // （备份会原样再占一份空间，与「删除释放空间」的目的相悖；自动清理同样是硬删除）。
     const { file } = body;
     if (!safePath(file) || !file.endsWith(".jsonl") || !existsSync(file)) throw Object.assign(new Error("文件不可访问"), { status: 400 });
-    const backup = backupFile(file);
     try { closeChatSession(file, "delete"); } catch {}
     unlinkSync(file);
-    return send(res, 200, { ok: true, backup });
+    invalidateSessionsCache();
+    return send(res, 200, { ok: true });
   }
 
   // 会话自动清理：读取策略 + 预览将被清理的会话（只读，不修改文件）
@@ -4276,6 +4909,21 @@ async function handleApi(req, res, url) {
     const body = await readBody(req);
     requireUnlock(body);
     return send(res, 200, runSessionRetention("manual"));
+  }
+
+  // 备份快照清理：扫描预览（只读）+ 按截止日期删除
+  if (path === "/api/backup/scan" && method === "GET") return send(res, 200, scanBackupBatches());
+  if (path === "/api/backup/cleanup" && method === "POST") {
+    const body = await readBody(req);
+    requireUnlock(body);
+    let cutoff = body.cutoffDate;
+    // 支持 days：删除 N 天前的快照（1=只留今天）
+    if (!cutoff && body.days !== undefined) {
+      const days = Number(body.days);
+      if (!Number.isInteger(days) || days < 1) throw Object.assign(new Error("天数需为 ≥1 的整数"), { status: 400 });
+      cutoff = backupCutoffDate(days);
+    }
+    return send(res, 200, runBackupCleanup(cutoff));
   }
 
   if (path === "/api/models" && method === "GET") return send(res, 200, collectModels());
@@ -4437,7 +5085,8 @@ async function handleApi(req, res, url) {
 
   if (path === "/api/org/employees" && method === "GET") {
     const usage = employeeUsageSummary().employees;
-    return send(res, 200, listOrgEmployees().map((e) => ({ ...e, usage: usage[e.id] || emptyEmployeeUsage() })));
+    const list = listOrgEmployees().map((e) => ({ ...e, pendingMemory: employeePendingMemory(e.id), usage: usage[e.id] || emptyEmployeeUsage() }));
+    return send(res, 200, withEmployeeTimeline(list));
   }
 
   // 员工累计 token / 金额（群聊与任务会话已计入）
@@ -4655,12 +5304,12 @@ async function handleApi(req, res, url) {
 
   // 组织全景：员工/部门/岗位/任务/群组/触发器 + 统计
   if (path === "/api/org/full" && method === "GET") {
-    const usage = employeeUsageSummary().employees;
-    const employees = listOrgEmployees().map((e) => ({ ...e, usage: usage[e.id] || emptyEmployeeUsage() }));
+    // collectOrgOverview() 内含全量会话扫描（会话用量时间线），一次请求内只算一次，避免重复扫描卡顿
+    const overview = collectOrgOverview();
     const tasks = listOrgTasks();
     const triggers = listOrgTriggers();
     return send(res, 200, {
-      ...collectOrgOverview(),
+      ...overview,
       tasks,
       groups: listOrgGroups(),
       triggers,
@@ -4668,7 +5317,7 @@ async function handleApi(req, res, url) {
       projects: listOrgProjects(),
       running: [...runningTasks.keys()],
       stats: {
-        ...collectOrgOverview().stats,
+        ...overview.stats,
         tasks: tasks.length,
         todo: tasks.filter((t) => t.status === "todo").length,
         doing: tasks.filter((t) => t.status === "doing").length,
@@ -4916,6 +5565,26 @@ async function handleApi(req, res, url) {
     ap.decidedAt = now();
     ap.decidedBy = "human";
     approvals.delete(id);
+    // A 阶段：拒绝审批是确定性事件（非模型推断），直接给责任员工记一条红线反馈
+    if (ap.decision === "reject") {
+      try {
+        const owner = listOrgTasks().find((t) => t.id === ap.taskId)?.assignee;
+        if (owner && listOrgEmployees().some((e) => e.id === owner)) {
+          const content = `审批被拒绝「${ap.title}」：${ap.detail || "需人工确认"}。此类操作需先征得人类确认。`;
+          const items = listEmployeeMemory(owner);
+          if (!items.some((m) => m.content === content)) {
+            items.push({
+              id: genId("mem"), type: "feedback", content: content.slice(0, 4000),
+              source: "auto:approval", status: "active", confidence: 1,
+              expiresAt: memoryExpiry("feedback"),
+              origin: ap.id, rationale: "审批拒绝事件自动记录", createdAt: now(),
+            });
+            saveEmployeeMemory(owner, items);
+            orgEmit("memory_pending", { employeeId: owner, count: 1, auto: true });
+          }
+        }
+      } catch (e) { console.error("[memory] approval reject record failed:", e.message); }
+    }
     orgEmit("approval", { taskId: ap.taskId, note: `审批 ${ap.decision === "approve" ? "通过" : "拒绝"}：${ap.title}` });
     return send(res, 200, { ok: true, approval: ap });
   }
@@ -5131,6 +5800,11 @@ async function handleApi(req, res, url) {
     orgBroadcast("group_message", msg);
     // 解析 @ 唤醒（未 @ 则默认 Leader）
     const targets = resolveGroupMentions(text, group);
+    // A/D 阶段：明确指示 + 人工纠正，按 @ 到的员工分别入候选池；候选需人工确认后才注入上下文
+    const memHints = targets.length
+      ? [...detectMemoryHints(text), ...detectCorrectionHints(text)].map((h) => ({ ...h, source: "auto:group" }))
+      : [];
+    if (memHints.length) for (const emp of targets) queueMemoryCandidates(emp.id, memHints, `group:${id}:${msg.id}`);
     const spawned = [];
     if (targets.length) {
       const recent = listOrgMessages(channel, 20);
@@ -5202,6 +5876,64 @@ async function handleApi(req, res, url) {
     return send(res, 200, runs.slice(0, 50));
   }
 
+  // B 阶段：任务验收后提炼记忆候选（用全局精简总结模型；失败静默，不影响验收）
+  // 必须放在通用 /api/org/memory/<id> 路由之前，否则 "extract" 会被当成员工 ID
+  if (path === "/api/org/memory/extract" && method === "POST") {
+    const body = await readBody(req);
+    requireUnlock(body);
+    return send(res, 200, await extractTaskMemory(body));
+  }
+
+  // D 阶段：IM / 外部渠道统一入口（确定性提取、零模型成本；IM 接入后直接调这里）
+  if (path === "/api/org/memory/from-text" && method === "POST") {
+    const body = await readBody(req);
+    requireUnlock(body);
+    const empId = String(body.employeeId || "").trim();
+    if (!empId || !listOrgEmployees().some((e) => e.id === empId))
+      throw Object.assign(new Error("员工不存在"), { status: 404 });
+    const text = String(body.text || "").slice(0, 4000);
+    const source = /^[a-z0-9:_-]{2,40}$/i.test(String(body.source || ""))
+      ? String(body.source) : "auto:im";
+    const hints = [...detectMemoryHints(text), ...detectCorrectionHints(text)]
+      .map((h) => ({ ...h, source }));
+    const added = queueMemoryCandidates(empId, hints, `${source}:${String(body.channel || "").slice(0, 80)}`);
+    return send(res, 200, { ok: true, added, candidates: hints });
+  }
+
+  // 全局记忆中心：一次拉出所有员工的记忆，按员工聚合；必须在通用 /api/org/memory/<id> 之前
+  if (path === "/api/org/memory/all" && method === "GET") {
+    const employees = listOrgEmployees();
+    const groups = employees.map((e) => {
+      const items = listEmployeeMemory(e.id).map((m) => ({
+        ...m,
+        expired: memoryExpired(m),
+        effective: m.status === "active" && !memoryExpired(m),
+      }));
+      items.sort((a, b) => {
+        const rank = (x) => x.status === "pending" ? 0 : x.expired ? 2 : 1;
+        return rank(a) - rank(b) || String(b.createdAt || "").localeCompare(String(a.createdAt || ""));
+      });
+      return {
+        employeeId: e.id,
+        employeeName: e.name,
+        role: e.role,
+        department: e.department,
+        status: e.status,
+        pending: items.filter((m) => m.status === "pending").length,
+        items,
+      };
+    });
+    const all = groups.flatMap((g) => g.items);
+    return send(res, 200, {
+      groups,
+      total: all.length,
+      pending: all.filter((m) => m.status === "pending").length,
+      active: all.filter((m) => m.effective).length,
+      expired: all.filter((m) => m.expired).length,
+      conflict: all.filter((m) => m.conflict && m.status === "pending").length,
+    });
+  }
+
   // 员工记忆 CRUD
   if (path.startsWith("/api/org/memory/") && method === "GET") {
     const id = decodeURIComponent(path.slice("/api/org/memory/".length));
@@ -5213,18 +5945,62 @@ async function handleApi(req, res, url) {
     requireUnlock(body);
     if (!listOrgEmployees().some((e) => e.id === id)) throw Object.assign(new Error("员工不存在"), { status: 404 });
     const items = listEmployeeMemory(id);
+    // 一键整理已生效记忆：口语原话 → 规则句，原话留在 rawContent 便于溯源
+    if (body.mode === "clean") {
+      const target = items.find((m) => m.id === body.memId);
+      if (!target) throw Object.assign(new Error("记忆不存在"), { status: 404 });
+      // 优先用原话重洗：若之前整理结果有误（如条件句被当重复删掉），可从 rawContent 恢复正确语义
+      const raw = String(target.rawContent || target.content || "");
+      const cleaned = cleanMemoryText(raw).slice(0, 4000);
+      if (!cleaned) throw Object.assign(new Error("记忆内容不能为空"), { status: 400 });
+      if (cleaned === target.content) return send(res, 200, { ok: true, changed: false, item: target, note: "无需整理" });
+      if (!target.rawContent) target.rawContent = String(target.content || "");
+      target.content = cleaned;
+      const backup = saveEmployeeMemory(id, items);
+      return send(res, 200, { ok: true, changed: true, item: target, backup, note: "已整理为规则句" });
+    }
+    // 候选池：采纳（可改内容/类型）或忽略；只有采纳后才 status=active，进入执行上下文
+    if (body.mode === "accept" || body.mode === "dismiss") {
+      const idx = items.findIndex((m) => m.id === body.memId && m.status === "pending");
+      if (idx < 0) throw Object.assign(new Error("候选不存在或已处理"), { status: 404 });
+      if (body.mode === "dismiss") {
+        items.splice(idx, 1);
+        const backup = saveEmployeeMemory(id, items);
+        return send(res, 200, { ok: true, backup, note: "候选已忽略" });
+      }
+      const item = items[idx];
+      const raw = String(body.content || item.content).trim();
+      const cleaned = cleanMemoryText(raw).slice(0, 4000);
+      if (!cleaned) throw Object.assign(new Error("记忆内容不能为空"), { status: 400 });
+      if (cleaned !== raw && !item.rawContent) item.rawContent = raw;
+      item.content = cleaned;
+      if (MEM_TYPES.includes(body.type)) item.type = body.type;
+      item.status = "active";
+      item.acceptedAt = now();
+      item.confidence = 1;
+      item.expiresAt = memoryExpiry(item.type);
+      item.conflict = false; // 人工采纳即视为裁决冲突
+      const backup = saveEmployeeMemory(id, items);
+      return send(res, 200, { ok: true, item, backup, note: "已加入长期记忆" });
+    }
     if (body.mode === "replace" && Array.isArray(body.items)) {
       const backup = saveEmployeeMemory(id, body.items);
       return send(res, 200, { ok: true, items: body.items, backup });
     }
+    const raw = String(body.content || "");
+    const content = cleanMemoryText(raw).slice(0, 4000);
+    if (!content) throw Object.assign(new Error("记忆内容不能为空"), { status: 400 });
     const item = {
       id: genId("mem"),
       type: MEM_TYPES.includes(body.type) ? body.type : "rule",
-      content: String(body.content || "").slice(0, 4000),
+      content,
+      rawContent: raw !== content ? raw.slice(0, 4000) : undefined,
       source: String(body.source || "manual"),
+      status: "active",
+      confidence: 1,
+      expiresAt: memoryExpiry(MEM_TYPES.includes(body.type) ? body.type : "rule"),
       createdAt: now(),
     };
-    if (!item.content) throw Object.assign(new Error("记忆内容不能为空"), { status: 400 });
     items.push(item);
     const backup = saveEmployeeMemory(id, items);
     return send(res, 200, { ok: true, item, backup, note: "记忆已添加" });
@@ -5366,6 +6142,7 @@ async function handleApi(req, res, url) {
       try { closeChatSession(old, "butler-reset"); } catch {}
       backup = backupFile(old);
       unlinkSync(old);
+      invalidateSessionsCache();
     }
     return send(res, 200, { ...ensureButlerSession(), backup });
   }
@@ -5399,7 +6176,30 @@ async function handleApi(req, res, url) {
       startedAt: SERVER_STARTED_AT,
       port: PORT,
       unlocked: EDIT_UNLOCKED,
+      hibernating,
+      piChildren: chatSessions.size,
+      runningTasks: runningTasks.size,
     });
+  }
+
+  // 服务级休眠：关闭 Pi 子进程 + 暂停调度器，保留 HTTP 壳供前端唤醒
+  if (path === "/api/hibernate" && method === "POST") {
+    if (!hibernating) {
+      hibernating = true;
+      pauseSchedulers();
+      console.log("[hibernation] 已进入休眠：Pi 子进程与调度器已释放");
+    }
+    return send(res, 200, { ok: true, hibernating: true, note: "已休眠，Pi 资源已释放" });
+  }
+
+  // 结束休眠：恢复调度器，Pi 子进程按会话懒重建
+  if (path === "/api/wake" && method === "POST") {
+    if (hibernating) {
+      hibernating = false;
+      resumeSchedulers();
+      console.log("[hibernation] 已唤醒：调度器恢复，Pi 子进程将按需重建");
+    }
+    return send(res, 200, { ok: true, hibernating: false, note: "已唤醒，服务恢复" });
   }
 
   // 一键重启：运维动作，不改变任何配置，因此不受只读编辑锁限制
@@ -5456,8 +6256,7 @@ server.listen(PORT, "127.0.0.1", () => {
   console.log(`会话自动清理：${retention.enabled ? `${retention.days} 天未更新且不在最近 ${retention.minKeep} 条内` : "未开启"}。`);
   refreshUsdCnyRate().catch(() => {});
   setInterval(() => { refreshUsdCnyRate().catch(() => {}); }, FX_TTL_MS).unref?.();
-  startTriggerScheduler();
-  startRetentionScheduler();
+  schedTimers.push(startTriggerScheduler(), startRetentionScheduler());
   reconcileSopRunsOnBoot();
 });
 

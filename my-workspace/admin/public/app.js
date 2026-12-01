@@ -25,6 +25,10 @@ function richInline(text) {
   s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong class="rt-strong">$1</strong>');
   return s;
 }
+/** 表格行：| a | b |；分隔行：| --- | :---: | */
+const rtIsTableRow = (line) => /^\s*\|/.test(line) && (line.match(/\|/g) || []).length >= 2;
+const rtIsTableSep = (line) => /^\s*\|?[\s:|-]+\|?\s*$/.test(line) && /-{2,}/.test(line);
+
 function richText(text) {
   const raw = String(text ?? "");
   if (!raw.trim()) return "";
@@ -32,17 +36,67 @@ function richText(text) {
   const out = [];
   let listBuf = [];
   let listType = "";
+  let gapPending = false; // 连续空行只留一个间隔，首尾空行不产生间隔
+  const emitGap = () => {
+    if (gapPending && out.length) out.push('<div class="rt-gap"></div>');
+    gapPending = false;
+  };
   const flushList = () => {
     if (!listBuf.length) return;
     const tag = listType === "ol" ? "ol" : "ul";
     out.push(`<${tag} class="rt-list">${listBuf.map((x) => `<li>${x}</li>`).join("")}</${tag}>`);
     listBuf = []; listType = "";
   };
-  for (const line of lines) {
-    const t = line.replace(/\s+$/, "");
+
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].replace(/\s+$/, "");
+
+    // 围栏代码块：```lang … ```
+    if (/^\s*```/.test(t)) {
+      flushList(); emitGap();
+      const code = [];
+      i++;
+      while (i < lines.length && !/^\s*```/.test(lines[i])) { code.push(lines[i]); i++; }
+      out.push(`<pre class="rt-pre"><code>${esc(code.join("\n"))}</code></pre>`);
+      continue;
+    }
+
+    // 表格：表头行 + 分隔行 + 若干数据行
+    if (rtIsTableRow(t) && i + 1 < lines.length && rtIsTableSep(lines[i + 1])) {
+      flushList(); emitGap();
+      const cells = (line) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+      const heads = cells(t);
+      i += 2; // 跳过分隔行
+      const rows = [];
+      while (i < lines.length && rtIsTableRow(lines[i])) { rows.push(cells(lines[i])); i++; }
+      i--; // 回退一格给外层 for 的 i++
+      const headHtml = heads.map((h) => `<th>${richInline(h)}</th>`).join("");
+      const bodyHtml = rows.map((r) => `<tr>${r.map((c) => `<td>${richInline(c)}</td>`).join("")}</tr>`).join("");
+      out.push(`<div class="rt-table-wrap"><table class="rt-table"><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`);
+      continue;
+    }
+
+    // 空行：挂起，遇到下一段内容时统一输出一个间隔
+    if (!t.trim()) { flushList(); gapPending = true; continue; }
+    emitGap();
+
+    // 水平线 --- / *** / ___
+    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(t)) { flushList(); out.push('<div class="rt-hr"></div>'); continue; }
+
     // 标题：# / ## / ###（结尾的 ## 也去掉）
     const h = t.match(/^(#{1,4})\s+(.+?)\s*#*$/);
     if (h) { flushList(); out.push(`<div class="rt-h rt-h${h[1].length}">${richInline(h[2])}</div>`); continue; }
+
+    // 引用：> text（连续行合并）
+    if (/^\s*>\s?/.test(t)) {
+      flushList();
+      const quote = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) { quote.push(lines[i].replace(/^\s*>\s?/, "")); i++; }
+      i--;
+      out.push(`<blockquote class="rt-quote">${quote.map((q) => richInline(q)).join("<br>")}</blockquote>`);
+      continue;
+    }
+
     // 无序列表：- / * / • 开头
     const ul = t.match(/^\s*[-*•]\s+(.+)$/);
     if (ul) { if (listType && listType !== "ul") flushList(); listType = "ul"; listBuf.push(richInline(ul[1])); continue; }
@@ -50,7 +104,6 @@ function richText(text) {
     const ol = t.match(/^\s*\d+[.)、]\s+(.+)$/);
     if (ol) { if (listType && listType !== "ol") flushList(); listType = "ol"; listBuf.push(richInline(ol[1])); continue; }
     flushList();
-    if (!t.trim()) { out.push('<div class="rt-gap"></div>'); continue; }
     // 结论/重点行：整行加粗或以"结论/总结/最终"开头 → 强调块
     const isKey = /^\s*(\*\*.{0,80}\*\*\s*$|(结论|总结|最终状态|关键|注意|重要)[:：])/.test(t);
     out.push(`<p class="rt-p${isKey ? " rt-key" : ""}">${richInline(t)}</p>`);
@@ -89,6 +142,53 @@ function rtToggleOrig(btn) {
 
 // 会话级「精简总结」开关：按会话文件持久化，默认关闭；额外调用模型，需用户主动开启
 const SUMMARY_KEY = "pi-admin-chat-summary";
+// 精简总结使用哪个模型：全局偏好（会话中心 + 群聊共用）。
+// 值 ""（默认）= 跟随聊天模型（群聊无单一聊天模型，回退服务端默认）；"provider|modelId" = 指定模型。
+const SUMMARY_MODEL_KEY = "pi-admin-summary-model";
+function summaryModelPref() {
+  try { return localStorage.getItem(SUMMARY_MODEL_KEY) || ""; } catch { return ""; }
+}
+function summaryModelParts() {
+  const v = summaryModelPref();
+  return v.includes("|") ? v.split("|") : ["", ""];
+}
+/** 精简总结的模型参数：跟随聊天模型时传当前会话模型；指定模型时传固定模型；都没有则不传（服务端回退默认） */
+function summaryModelParams() {
+  const [provider, modelId] = summaryModelParts();
+  if (provider && modelId) return { provider, modelId };
+  return null;
+}
+/** 设置页下拉切换全局精简总结模型：立即生效，所有会话/群聊共用 */
+function summaryGlobalModelChange() {
+  const sel = $("#summaryGlobalModel");
+  if (!sel) return;
+  const v = sel.value;
+  try { localStorage.setItem(SUMMARY_MODEL_KEY, v); } catch {}
+  const hint = $("#summaryModelHint");
+  if (hint) hint.textContent = v ? `当前：指定模型 ${v.replace("|", " / ")}` : "当前：跟随聊天模型";
+  toast(v ? `精简总结已全局设为：${v.replace("|", " / ")}` : "精简总结已全局设为跟随聊天模型", "ok");
+}
+/** 加载设置页「精简总结全局模型」下拉（跟随聊天模型 + 所有已配置模型） */
+let summaryModelsCache = null;
+async function loadSummaryGlobalModel() {
+  const sel = $("#summaryGlobalModel");
+  if (!sel) return;
+  if (!summaryModelsCache) {
+    try { summaryModelsCache = await api("/api/models/configured"); } catch { summaryModelsCache = { providers: [] }; }
+  }
+  const opts = (summaryModelsCache.providers || []).map((p) =>
+    `<optgroup label="${esc(p.label)}">${(p.models || []).map((m) =>
+      `<option value="${esc(p.id)}|${esc(m.id)}" title="${esc(m.id)}">${esc(m.name || m.id)}</option>`).join("")}</optgroup>`).join("");
+  sel.innerHTML = `<option value="">跟随聊天模型</option>${opts}`;
+  const cur = summaryModelPref();
+  // 指定模型若已从配置移除，仍保留一项避免偏好丢失
+  if (cur && ![...sel.options].some((o) => o.value === cur)) {
+    sel.insertAdjacentHTML("beforeend", `<option value="${esc(cur)}">${esc(cur.replace("|", " / "))}（已移除）</option>`);
+  }
+  sel.value = cur;
+  const hint = $("#summaryModelHint");
+  if (hint) hint.textContent = cur ? `当前：指定模型 ${cur.replace("|", " / ")}` : "当前：跟随聊天模型";
+}
 function summaryEnabled(file) {
   try { return !!(JSON.parse(localStorage.getItem(SUMMARY_KEY) || "{}")[file]); } catch { return false; }
 }
@@ -120,7 +220,8 @@ async function renderSummary(bubble, text) {
   // 原文默认隐藏，点「展开原文」才显示
   if (orig) orig.classList.add("rt-orig-hidden");
   try {
-    const model = chatCurrentModel || {};
+    // 指定模型优先；否则跟随当前聊天模型（无则不传，服务端回退默认）
+    const model = summaryModelParams() || chatCurrentModel || {};
     const r = await api("/api/chat/summarize", {
       method: "POST",
       body: JSON.stringify({ text, provider: model.provider || "", modelId: model.modelId || "" }),
@@ -169,7 +270,9 @@ async function gcRenderSummary(wrap, text) {
   body.insertBefore(card, orig);
   if (orig) orig.classList.add("rt-orig-hidden");
   try {
-    const r = await api("/api/chat/summarize", { method: "POST", body: JSON.stringify({ text }) });
+    // 群聊：指定模型则传入；「跟随聊天」在群聊无单一聊天模型，不传 → 服务端回退默认
+    const model = summaryModelParams() || {};
+    const r = await api("/api/chat/summarize", { method: "POST", body: JSON.stringify({ text, provider: model.provider || "", modelId: model.modelId || "" }) });
     card.querySelector(".rt-summary-body").innerHTML = richText(r.summary || "（无结果）");
     const cost = r.cost?.cny ? ` · ${fmtCost(r.cost.cny)}` : "";
     card.querySelector(".rt-summary-tag").textContent = `AI 精简${cost}`;
@@ -960,7 +1063,7 @@ function fmtSessionTime(ts) {
 }
 
 // ---------- 导航 ----------
-const TAB_TITLES = { overview: "概览", resources: "资源管理", skilllib: "技能库", soptpl: "SOP 模板", org: "组织概览", employees: "员工管理", groups: "团队 Group", tasks: "任务看板", collab: "协作中心", autonomous: "自主工作", knowledge: "知识库", settings: "设置编辑", sessions: "会话中心", models: "模型与认证" };
+const TAB_TITLES = { overview: "概览", resources: "资源管理", skilllib: "技能库", soptpl: "SOP 模板", org: "组织概览", employees: "员工管理", groups: "团队 Group", tasks: "任务看板", collab: "协作中心", autonomous: "自主工作", knowledge: "知识库", memoryCenter: "记忆中心", settings: "设置编辑", sessions: "会话中心", models: "模型与认证" };
 $$(".nav-item").forEach((btn) => {
   btn.addEventListener("click", () => {
     const tab = btn.dataset.tab;
@@ -978,11 +1081,14 @@ $$(".nav-item").forEach((btn) => {
     if (tab === "collab") loadCollab();
     if (tab === "autonomous") loadTriggers();
     if (tab === "knowledge") loadKnowledge();
+    if (tab === "memoryCenter") loadMemoryCenter();
     if (tab === "sessions") loadSessions();
     if (tab === "models") loadModels();
     if (tab === "settings") {
       if (!$("#settingsEditor").value) loadSettings();
       loadRetention();
+      loadBackupScan();
+      loadSummaryGlobalModel();
     }
   });
 });
@@ -1678,6 +1784,81 @@ async function submitRetentionNow() {
   } catch (e) { toast(e.message, "err"); }
 }
 
+// ---------- 备份快照清理 ----------
+let backupScanData = null;
+function backupFmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1073741824) return `${(n / 1048576).toFixed(1)} MB`;
+  return `${(n / 1073741824).toFixed(2)} GB`;
+}
+
+async function loadBackupScan() {
+  try {
+    backupScanData = await api("/api/backup/scan");
+    const { days, totalDirs, totalFiles, totalBytes, oldest, newest } = backupScanData;
+    $("#backupScanSummary").textContent = totalDirs
+      ? `${totalDirs} 批 · ${totalFiles} 份 · ${backupFmtBytes(totalBytes)}`
+      : "无备份";
+    const rows = days.map((d) =>
+      `<div class="retention-row"><span class="retention-name">${esc(d.date)}</span><span class="retention-meta">${d.dirs} 批 / ${d.files} 份 · ${backupFmtBytes(d.bytes)}</span></div>`
+    ).join("");
+    $("#backupScanList").innerHTML = rows
+      ? `<div class="retention-list-head">共 ${totalDirs} 批 · ${backupFmtBytes(totalBytes)}${oldest ? ` · ${esc(oldest.slice(0, 10))} ~ ${esc(newest.slice(0, 10))}` : ""}</div>` + rows
+      : `<div class="retention-empty">当前没有备份快照</div>`;
+  } catch (e) { toast(e.message, "err"); }
+}
+
+// 计算当前选择对应的待删批次与可释放字节（与后端同口径：严格早于 cutoff 的日期）
+function backupCleanupPlan() {
+  const d = backupScanData;
+  if (!d) return null;
+  const sel = $("#backupCutoff").value;
+  let cutoff = null;
+  if (sel === "all") {
+    return { sel, label: "全部备份", dirs: d.totalDirs, files: d.totalFiles, bytes: d.totalBytes };
+  }
+  const days = Number(sel);
+  cutoff = backupCutoffDateLocal(days);
+  const hit = d.days.filter((x) => x.date < cutoff);
+  return {
+    sel, days, cutoff,
+    label: `${days} 天前（${cutoff} 之前）`,
+    dirs: hit.reduce((s, x) => s + x.dirs, 0),
+    files: hit.reduce((s, x) => s + x.files, 0),
+    bytes: hit.reduce((s, x) => s + x.bytes, 0),
+  };
+}
+function backupCutoffDateLocal(days) {
+  const dt = new Date();
+  dt.setDate(dt.getDate() - days);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${dt.getFullYear()}-${p(dt.getMonth() + 1)}-${p(dt.getDate())}`;
+}
+
+function openBackupCleanupConfirm() {
+  if (!backupScanData) { toast("请先刷新备份预览", ""); return; }
+  const plan = backupCleanupPlan();
+  if (!plan || !plan.dirs) { toast("所选范围内没有可清理的备份", ""); return; }
+  $("#backupConfirmRange").textContent = `${plan.label} · ${plan.dirs} 批`;
+  $("#backupConfirmBytes").textContent = backupFmtBytes(plan.bytes);
+  $("#backupCleanupModal").dataset.sel = plan.sel;
+  $("#backupCleanupModal").classList.remove("hidden");
+}
+function closeBackupCleanupConfirm() { $("#backupCleanupModal").classList.add("hidden"); }
+
+async function submitBackupCleanup() {
+  const sel = $("#backupCleanupModal").dataset.sel;
+  closeBackupCleanupConfirm();
+  try {
+    const body = sel === "all" ? { cutoffDate: "all", unlocked: true } : { days: Number(sel), unlocked: true };
+    const r = await api("/api/backup/cleanup", { method: "POST", body: JSON.stringify(body) });
+    toast(r.deletedDirs ? `已删除 ${r.deletedDirs} 批备份，释放 ${backupFmtBytes(r.freedBytes)}` : "没有可删除的备份", "ok");
+    await loadBackupScan();
+  } catch (e) { toast(e.message, "err"); }
+}
+
 // ---------- 会话中心：三栏联动（员工 / 群 / 会话 / 对话）----------
 let sessionsCache = [];
 let groupsCache = [];                 // 协作群（作为一类会话归属）
@@ -2156,6 +2337,35 @@ function switchTab(tab) {
   if (btn) btn.click();
 }
 
+// ---------- 记忆中心：待确认数量与侧栏角标 ----------
+let memoryPendingCount = 0;
+function refreshMemoryBadge() {
+  const badge = $("#memNavBadge");
+  if (!badge) return;
+  const n = Number(memoryPendingCount) || 0;
+  badge.textContent = n > 99 ? "99+" : String(n);
+  badge.classList.toggle("hidden", n === 0);
+  const btn = badge.closest(".nav-item");
+  if (btn) btn.classList.toggle("has-pending", n > 0);
+}
+/** 启动时补拉一次：SSE 只推连接之后产生的事件，刷新前已有的候选靠这里发现 */
+async function bootstrapMemoryPending() {
+  try {
+    const d = await api("/api/org/memory/all");
+    memoryPendingCount = Number(d.pending) || 0;
+    refreshMemoryBadge();
+    if (memoryPendingCount > 0) {
+      mcPush({
+        key: "memory:pending:summary",
+        kind: "memory",
+        title: `${memoryPendingCount} 条记忆待你确认`,
+        body: "确认后才会注入员工执行上下文，点击直达记忆中心",
+      });
+    }
+    return d;
+  } catch { return null; }
+}
+
 // ---------- 专注模式：只显示会话中心，其余区域全部让出空间 ----------
 function toggleFocusMode(force) {
   const on = typeof force === "boolean" ? force : !document.body.classList.contains("focus-mode");
@@ -2180,6 +2390,7 @@ let chatFile = null;          // 当前会话文件
 let chatStreaming = false;    // 模型是否正在回复
 let chatStreamEl = null;      // 正在流式填充的 assistant 气泡
 let chatStreamText = "";
+let chatThinkingEl = null;    // 「正在思考」占位气泡：发出消息到首个正文之间显示，消除思考阶段空白感
 let chatHistoryCount = 0;     // 已渲染的历史消息数（用于去重）
 let chatCurrentModel = null;  // 当前会话使用的模型 {provider, modelId}
 let chatAgentName = "Pi";     // 当前会话的助手显示名（员工会话显示员工名）
@@ -2222,7 +2433,39 @@ function chatScroll() {
   if (box) box.scrollTop = box.scrollHeight;
 }
 
+/**
+ * 「正在思考」占位气泡：用户点发送后立刻显示，让模型思考阶段（常 3-8 秒、无正文 delta）
+ * 有可见进展，不再像卡住。首个正文 delta 到达时由 chatHideThinking 移除，正文另起气泡。
+ * 幂等：重复调用不会叠加；已有正文气泡时不显示（ steer 排队场景）。
+ */
+function chatShowThinking() {
+  if (chatThinkingEl?.isConnected) return;
+  if (chatStreamEl) return; // 已有正在输出的气泡，不重复占位
+  const el = chatBubble("assistant", "");
+  if (!el) return;
+  const textEl = el.querySelector(".chat-msg-text");
+  textEl.classList.add("chat-thinking");
+  textEl.innerHTML = `<span class="ct-dots"><i></i><i></i><i></i></span><span class="ct-label">正在思考…</span>`;
+  chatThinkingEl = el;
+  chatScroll();
+}
+/** 移除占位气泡（首个正文到达 / 结束 / 报错 / 切换会话） */
+function chatHideThinking() {
+  try { chatThinkingEl?.remove(); } catch {}
+  chatThinkingEl = null;
+}
+/** 思考阶段若有工具调用，把占位文案切成「正在执行…」，让用户知道不是卡住 */
+function chatThinkingStep(name) {
+  if (!chatThinkingEl?.isConnected) return;
+  const label = chatThinkingEl.querySelector(".ct-label");
+  if (label) label.textContent = name ? `正在执行 ${name}…` : "正在思考…";
+}
+
 function chatBubble(role, text, meta = "", rich = false, images = [], entryId = "") {
+  // 富文本气泡若正文全是空白（Pi 常把换行/空格当作一条 assistant 消息），
+  // 不要建空壳——否则聊天区会出现一条带边框的空白气泡，看起来像没渲染完。
+  // 流式占位气泡 rich=false，不受影响。
+  if (rich && !String(text ?? "").trim()) return null;
   const wrap = document.createElement("div");
   const box = $("#chatMessages");
   // 自动派发的任务卡首条消息标成「任务指令」，不要显示成「你/我」发的消息
@@ -2239,7 +2482,7 @@ function chatBubble(role, text, meta = "", rich = false, images = [], entryId = 
     <div class="chat-msg-body"><div class="chat-msg-head"><b>${esc(label)}</b>${meta ? `<span class="chat-msg-meta">${esc(meta)}</span>` : ""}${extBtns}${forkBtn}</div>
     <div class="chat-msg-text"></div></div>`;
   const el = wrap.querySelector(".chat-msg-text");
-  if (rich) el.innerHTML = richMessage(text); else el.textContent = text;
+  if (rich) { el.classList.add("rt-rendered"); el.innerHTML = richMessage(text); } else el.textContent = text;
   if (images?.length) {
     const gallery = document.createElement("div");
     gallery.className = "chat-msg-images";
@@ -2938,9 +3181,21 @@ async function viewSession(file, name) {
 
   // 关闭上一条连接
   if (chatES) { try { chatES.close(); } catch {} chatES = null; }
+  // 员工工作台的 edES 可能正连着同一会话文件（切 tab 离开对话时若未清理），
+  // 两条 SSE 会让 user_echo/delta 各推两次、消息翻倍——这里兜底关掉，确保同 file 全站只有一条连接。
+  if (typeof edES !== "undefined" && edES) {
+    let edFile = "";
+    try {
+      const u = String(edES.url || "");
+      const m = u.match(/[?&]file=([^&]*)/);
+      if (m) edFile = decodeURIComponent(m[1]);
+    } catch {}
+    if (edFile === file) stopEdChat();
+  }
   chatFile = file;
   syncSummaryToggle();
   chatCurrentModel = null;
+  chatHideThinking();
   chatStreamEl = null;
   chatStreamText = "";
   chatHistoryCount = 0;
@@ -2982,7 +3237,7 @@ async function viewSession(file, name) {
     // 否则清空后一条都不渲染，聊天区就是一片空白。
     // toolResult 也要保留：它是工具执行的输出，属于「过程块」，不该被当正文逐条刷屏。
     const visible = (d.entries || []).filter((e) =>
-      ["user", "assistant", "toolResult"].includes(e.role) && (e.text || e.blocks?.length));
+      ["user", "assistant", "toolResult"].includes(e.role) && (e.text || e.blocks?.length || e.error));
     if (visible.length) {
       // 一轮对话里可能有几十条「只有 thinking / toolCall」的 assistant 消息。
       // 先把过程块攒起来，遇到下一条正文（或用户消息）时合并成一条「查看 N 个步骤」。
@@ -3012,7 +3267,17 @@ async function viewSession(file, name) {
           continue;
         }
         if (e.blocks?.length) pendingBlocks.push(...e.blocks);
-        if (e.text) {
+        // 模型响应失败：即使没有正文也要显示错误气泡（持久保留，刷新后仍在）
+        if (e.error) {
+          flushProcess();
+          // 无正文时 rich=false 建壳（rich=true 会被空白拦截），再手动按富文本渲染错误块
+          const bubble = chatBubble("assistant", e.text || "", meta, !!e.text);
+          if (bubble) {
+            const textEl = bubble.querySelector(".chat-msg-text");
+            textEl.classList.add("rt-rendered");
+            textEl.innerHTML += `<div class="rt-error"><svg class="icon"><use href="#i-circle-alert"/></svg><div class="rt-error-text"><b>模型响应失败</b><span>${esc(e.error)}</span></div></div>`;
+          }
+        } else if (e.text) {
           flushProcess();
           chatBubble("assistant", e.text, meta, true);
         }
@@ -3026,6 +3291,15 @@ async function viewSession(file, name) {
   }
 
   // 2) 建立 SSE 长连接
+  // 休眠中：历史消息（第 1 步只读接口）已照常显示，但建立实时连接会被后端以 503 拒绝。
+  // 与其弹「出错了」吓人，这里直接跳过连接、温和提示；唤醒后 toggleHibernate 会补连。
+  if (typeof hibernating !== "undefined" && hibernating) {
+    chatSetStatus("warn", "休眠中");
+    $("#chatModelBadge").textContent = "休眠中";
+    $("#chatModelBadge")?.classList.remove("hidden");
+    toast("休眠中，历史消息可查看；点「结束休眠」后可实时对话", "info");
+    return;
+  }
   try {
     chatES = new EventSource(`/api/chat/stream?file=${encodeURIComponent(file)}`);
     chatES.addEventListener("hello", (ev) => {
@@ -3062,6 +3336,7 @@ async function viewSession(file, name) {
     chatES.addEventListener("delta", (ev) => {
       const d = JSON.parse(ev.data);
       if (!d.text) return;
+      chatHideThinking(); // 正文开始，移除「正在思考」占位
       chatStreamText += d.text;
       if (!chatStreamEl) {
         // 正文开始：把此前累积的工具步骤折叠条定型，正文另起一条气泡，
@@ -3077,6 +3352,7 @@ async function viewSession(file, name) {
       const name = d.name || "tool";
       const phase = d.phase || "start";
       if (phase === "start") {
+        chatThinkingStep(name); // 占位文案更新为「正在执行 xxx…」，避免长工具调用像卡死
         chatToolRecords.push({ name, detail: chatToolDetail(d.args), phase: "running", isError: false });
       } else {
         // end：更新最后一条同名工具为完成态
@@ -3122,6 +3398,29 @@ async function viewSession(file, name) {
     });
     chatES.addEventListener("message_end", (ev) => {
       const d = JSON.parse(ev.data);
+      chatHideThinking(); // 收到结束事件即清理占位（正常/失败都走这里）
+      // 模型响应失败（stopReason=error，如上游 403/余额不足）：后端把原因放在 d.error。
+      // 必须在聊天列表里持久显示，不能只靠 toast、更不能把气泡删掉——否则用户以为「没回应」。
+      if (d.error) {
+        let target = chatStreamEl;
+        if (!target) target = chatBubble("assistant", "", ""); // 失败前没有任何 delta，新建一条
+        if (target) {
+          const textEl = target.querySelector(".chat-msg-text");
+          textEl.classList.add("rt-rendered");
+          const body = d.text ? richMessage(d.text) : "";
+          textEl.innerHTML = body + `<div class="rt-error"><svg class="icon"><use href="#i-circle-alert"/></svg><div class="rt-error-text"><b>模型响应失败</b><span>${esc(d.error)}</span></div></div>`;
+        }
+        chatSetStatus("err", "响应失败");
+        chatStreamEl = null;
+        chatStreamText = "";
+        if (d.usage) {
+          chatRunUsage = mergeUsages(chatRunUsage, d.usage);
+          chatRunCostCny += Number(d.cost?.cny) || 0;
+          if (d.cost?.label) chatRunCostLabels.add(d.cost.label);
+          chatUpdateUsageBadge();
+        }
+        return;
+      }
       if (d.text && chatStreamEl) {
         const textEl = chatStreamEl.querySelector(".chat-msg-text");
         textEl.innerHTML = richMessage(d.text);
@@ -3165,6 +3464,7 @@ async function viewSession(file, name) {
       let msg = "出错了";
       try { msg = JSON.parse(ev.data).message || msg; } catch {}
       toast(msg, "err");
+      chatHideThinking();
       chatSetRunning(false);
     });
     chatES.addEventListener("model_changed", (ev) => {
@@ -3173,6 +3473,7 @@ async function viewSession(file, name) {
     });
     chatES.addEventListener("process_exit", (ev) => {
       const d = JSON.parse(ev.data);
+      chatHideThinking();
       chatSetRunning(false);
       // 已显示锁错误面板时不再用 toast 覆盖
       if ($("#chatMessages .chat-fatal")) return;
@@ -3304,6 +3605,8 @@ async function chatSend() {
     chatResetRunTools();
     $("#chatUsageBadge")?.classList.add("hidden");
     chatSetRunning(true);
+    // 立刻给出「正在思考」反馈：模型思考阶段无正文 delta，不占位会像卡住
+    chatShowThinking();
   } catch (e) {
     toast(e.message, "err");
     input.value = message; // 恢复文字；图片不恢复，避免误重发
@@ -3470,14 +3773,14 @@ function exportSession(file) {
 async function deleteSession(file, id, name) {
   const label = (name && String(name).trim()) ? String(name) : `${String(id || "").slice(0, 8)}…`;
   if (!(await appConfirm({
-    title: "删除会话", subtitle: "会话移除后可在备份中找回",
+    title: "删除会话", subtitle: "彻底删除，不可恢复",
     message: `确定删除会话「${label}」吗？`,
-    detail: "原文件会先备份到 admin/.backups/，然后彻底删除。",
-    okText: "确认删除", icon: "trash",
+    detail: "会话文件将被直接删除以释放磁盘空间，不会保留备份，删除后无法找回。",
+    okText: "确认删除", icon: "trash", tone: "danger", safe: false,
   }))) return;
   try {
     await api("/api/session", { method: "DELETE", body: JSON.stringify({ file }) });
-    toast("已删除（原文件已备份）", "ok");
+    toast("会话已彻底删除，磁盘空间已释放", "ok");
     if (chatFile === file) closeSessionDetail();
     loadSessions();
   } catch (e) { toast(e.message, "err"); }
@@ -3965,6 +4268,8 @@ function renderOrgStats(stats) {
     { label: "部门", value: stats.departments, sub: "组织架构分组", icon: "building", color: "var(--purple)", soft: "var(--purple-soft)" },
     { label: "岗位模板", value: stats.roles, sub: "含内置与自定义", icon: "briefcase", color: "var(--cyan)", soft: "var(--cyan-soft)" },
   ];
+  // 有待确认记忆时才出现的提醒卡：点开员工工作台的记忆页即可处理
+  if (stats.pendingMemory > 0) cards.push({ label: "待确认记忆", value: stats.pendingMemory, sub: "员工工作台 → 记忆", icon: "sparkle", color: "var(--red)", soft: "var(--amber-soft)" });
   $("#orgStatGrid").innerHTML = cards.map((s) => `
     <div class="stat-card">
       <div class="stat-top"><span class="stat-label">${s.label}</span><span class="stat-icon" style="background:${s.soft};color:${s.color}">${icon(s.icon)}</span></div>
@@ -4194,7 +4499,10 @@ function renderEmployees() {
     const usage = e.usage || {};
     const usageTokens = Number(usage.totalTokens) || 0;
     const usageCny = Number(usage.totalCostCny) || 0;
+    const todayTokens = Number(usage.todayTokens) || 0;
+    const todayCny = Number(usage.todayCostCny) || 0;
     const usageTip = `${fmtTokensFull(usageTokens)} tokens · ${usage.resetAt ? `上次重置 ${fmtSessionTime(usage.resetAt)}` : "含会话、群聊 @ 唤醒与群 SOP 任务消耗"}`;
+    const todayTip = `${fmtTokensFull(todayTokens)} tokens · 今日真实用量（按消息时间归入自然日）`;
     const actions = `
       <button class="btn btn-sm" title="员工工作台（记忆/技能/权限/任务/对话）" onclick='openEmpDetail(${JSON.stringify(e.id)})'>${icon("sparkle")}</button>
       ${e.status === "archived" ? "" : `<button class="btn btn-sm" title="对话" onclick='openEmployeeChat(${JSON.stringify(e.id)})'>${icon("terminal")}</button>`}
@@ -4210,6 +4518,8 @@ function renderEmployees() {
       <td>${esc(empLabel(e.reportsTo))}</td>
       <td class="mono" style="font-size:11px">${model}</td>
       <td>${skills}</td>
+      <td class="mono" style="font-size:11px" title="${esc(todayTip)}">${todayTokens ? fmtTokens(todayTokens) + " tok" : "—"}</td>
+      <td class="mono" style="font-size:11px;color:var(--green)" title="${esc(todayTip)}">${todayCny ? fmtCost(todayCny) : "—"}</td>
       <td class="mono" style="font-size:11px" title="${esc(usageTip)}">${fmtTokens(usageTokens)}${usageTokens ? " tok" : ""}</td>
       <td class="mono" style="font-size:11px;color:var(--green)" title="${esc(usageTip)}">${fmtCost(usageCny)}</td>
       <td><span class="tag status-${esc(e.status)}"><span class="status-dot status-${esc(e.status)}"></span>${esc(statusLabel(e.status))}</span></td>
@@ -4725,6 +5035,21 @@ function connectOrgEvents() {
       try { mcCollectEvent(e.type || d.type, d); } catch {}
     };
     ["task_created","task_assigned","task_status","task_done","task_failed","handoff","trigger_fired","approval","message","employee_usage","chat_run_state"].forEach((ev) => orgES.addEventListener(ev, relabel));
+    // 待确认记忆：实时进消息中心 + 侧栏角标，点击直达记忆中心；正在看记忆中心时不重复提醒
+    orgES.addEventListener("memory_pending", (e) => {
+      try {
+        const d = JSON.parse(e.data || "{}");
+        if ($("#view-memoryCenter")?.classList.contains("active")) { refreshMemoryCenter(); return; }
+        mcPush({
+          key: `memory:${d.employeeId || "all"}`,
+          kind: "memory",
+          title: "有新的待确认记忆",
+          body: `${empById(d.employeeId)?.name || d.employeeId || "员工"} 新增 ${d.count || 1} 条，确认后才注入执行上下文`,
+        });
+        mcSetNotify();
+        refreshMemoryBadge();
+      } catch {}
+    });
     // 群聊任务的 Pi 交互请求：只投递到当前打开的群聊会话，避免串群
     orgES.addEventListener("group_ui_request", (e) => {
       try { const d = JSON.parse(e.data || "{}"); if (gcIsCurrentChat(d)) gcRenderUICard(d); } catch {}
@@ -4840,6 +5165,9 @@ function closeEmpDetail() {
 }
 
 function switchEdTab(tab) {
+  // 离开「对话」tab 必须关掉 edES，否则它会在后台继续连着同一会话文件；
+  // 用户再到会话中心打开同一会话时会出现两条 SSE，消息/回复各渲染两遍。
+  if (currentEdTab === "chat" && tab !== "chat") stopEdChat();
   currentEdTab = tab;
   $$(".edt").forEach((b) => b.classList.toggle("active", b.dataset.edtab === tab));
   if (!currentEdEmployee) return;
@@ -4933,6 +5261,99 @@ async function saveEdEmployeeModel() {
   } catch (e) { toast(e.message, "err"); }
 }
 
+/**
+ * 员工近30天用量折线图（单员工，双线：Token 实线 / 金额虚线，各自归一化共用日期轴）。
+ * 纯静态 SVG + hover 命中区，零依赖。daily=[{date,tokens,cny}]。
+ */
+function empUsageChart(daily) {
+  const rows = Array.isArray(daily) ? daily : [];
+  if (!rows.length || !rows.some((r) => (Number(r.tokens) || 0) > 0 || (Number(r.cny) || 0) > 0))
+    return `<div class="emp-usage-empty">近 30 天暂无用量记录</div>`;
+  const W = 720, H = 190, L = 46, R = 46, T = 16, B = 26;
+  const iw = W - L - R, ih = H - T - B;
+  const maxTok = Math.max(1, ...rows.map((r) => Number(r.tokens) || 0));
+  const maxCny = Math.max(0.01, ...rows.map((r) => Number(r.cny) || 0));
+  const px = (i) => L + (rows.length === 1 ? iw / 2 : (i / (rows.length - 1)) * iw);
+  const pyTok = (v) => T + ih - (v / maxTok) * ih;
+  const pyCny = (v) => T + ih - (v / maxCny) * ih;
+  const line = (vals, py) => vals.map((v, i) => `${i ? "L" : "M"}${px(i).toFixed(1)},${py(v).toFixed(1)}`).join(" ");
+  const tokPts = rows.map((r) => Number(r.tokens) || 0);
+  const cnyPts = rows.map((r) => Number(r.cny) || 0);
+  const tokLine = line(tokPts, pyTok);
+  const cnyLine = line(cnyPts, pyCny);
+  const tokArea = `${tokLine} L${px(rows.length - 1).toFixed(1)},${(T + ih).toFixed(1)} L${px(0).toFixed(1)},${(T + ih).toFixed(1)} Z`;
+  const grid = [0, 1, 2, 3, 4].map((i) => {
+    const y = T + (ih / 4) * i;
+    return `<line class="emp-usage-grid" x1="${L}" y1="${y.toFixed(1)}" x2="${W - R}" y2="${y.toFixed(1)}"/>`
+      + `<text class="emp-usage-axis" x="${L - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end">${esc(fmtTokens(maxTok * (4 - i) / 4))}</text>`
+      + `<text class="emp-usage-axis emp-usage-axis-r" x="${W - R + 6}" y="${(y + 3).toFixed(1)}" text-anchor="start">${esc(fmtCost(maxCny * (4 - i) / 4))}</text>`;
+  }).join("");
+  const xLabels = rows.map((r, i) => {
+    if (rows.length > 10 && i % 5 !== 0 && i !== rows.length - 1) return "";
+    return `<text class="emp-usage-axis" x="${px(i).toFixed(1)}" y="${H - 8}" text-anchor="middle">${esc(r.date.slice(5))}</text>`;
+  }).join("");
+  const hits = rows.map((r, i) => {
+    const left = i === 0 ? L - iw / (rows.length * 2) : (px(i - 1) + px(i)) / 2;
+    const right = i === rows.length - 1 ? W - R + iw / (rows.length * 2) : (px(i) + px(i + 1)) / 2;
+    return `<rect class="emp-usage-hit" x="${left.toFixed(1)}" y="${T}" width="${(right - left).toFixed(1)}" height="${ih}" data-i="${i}"/>`;
+  }).join("");
+  const hoverDots = `<circle class="emp-usage-hdot" id="empTokDot" r="4" style="stroke:var(--cyan);display:none"/>`
+    + `<circle class="emp-usage-hdot" id="empCnyDot" r="4" style="stroke:var(--green);display:none"/>`;
+  return `<div class="emp-usage-chart" data-chart="1">
+    <div class="emp-usage-legend"><span><i style="background:var(--cyan)"></i>Token（实线·左轴）</span><span><i style="background:var(--green)"></i>金额（虚线·右轴）</span><em>近 30 天</em></div>
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="员工近30天 Token 与费用趋势">
+      <defs><linearGradient id="empUsageGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="var(--cyan)" stop-opacity=".2"/><stop offset="100%" stop-color="var(--cyan)" stop-opacity="0"/></linearGradient></defs>
+      ${grid}${xLabels}
+      <path d="${tokArea}" fill="url(#empUsageGrad)"/>
+      <path class="emp-usage-line" style="stroke:var(--cyan)" d="${tokLine}"/>
+      <path class="emp-usage-line emp-usage-line-cost" style="stroke:var(--green)" d="${cnyLine}"/>
+      <line id="empUsageGuide" class="emp-usage-guide" x1="0" y1="${T}" x2="0" y2="${T + ih}" style="display:none"/>
+      ${hoverDots}${hits}
+    </svg>
+    <div class="emp-usage-tip hidden"></div>
+  </div>`;
+}
+
+/** 绑定员工折线图 hover（在 innerHTML 写入后调用） */
+function bindEmpUsageChart() {
+  const box = document.querySelector("#edBody .emp-usage-chart");
+  if (!box) return;
+  const emp = currentEdEmployee;
+  const rows = emp?.usage?.daily || [];
+  const svg = box.querySelector("svg");
+  const tip = box.querySelector(".emp-usage-tip");
+  const guide = box.querySelector("#empUsageGuide");
+  const tokDot = box.querySelector("#empTokDot");
+  const cnyDot = box.querySelector("#empCnyDot");
+  const W = 720, L = 46, R = 46, T = 16, B = 26, H = 190, ih = H - T - B;
+  const iw = W - L - R;
+  const maxTok = Math.max(1, ...rows.map((r) => Number(r.tokens) || 0));
+  const maxCny = Math.max(0.01, ...rows.map((r) => Number(r.cny) || 0));
+  const px = (i) => L + (rows.length === 1 ? iw / 2 : (i / (rows.length - 1)) * iw);
+  box.querySelectorAll(".emp-usage-hit").forEach((hit) => {
+    hit.addEventListener("mousemove", () => {
+      const i = Number(hit.dataset.i);
+      const r = rows[i];
+      if (!r) return;
+      const x = px(i);
+      guide.style.display = "";
+      guide.setAttribute("x1", x.toFixed(1)); guide.setAttribute("x2", x.toFixed(1));
+      const tv = Number(r.tokens) || 0, cv = Number(r.cny) || 0;
+      tokDot.style.display = ""; tokDot.setAttribute("cx", x.toFixed(1)); tokDot.setAttribute("cy", (T + ih - (tv / maxTok) * ih).toFixed(1));
+      cnyDot.style.display = ""; cnyDot.setAttribute("cx", x.toFixed(1)); cnyDot.setAttribute("cy", (T + ih - (cv / maxCny) * ih).toFixed(1));
+      tip.classList.remove("hidden");
+      tip.innerHTML = `<div class="emp-usage-tip-date">${esc(r.date)}</div><div><i style="background:var(--cyan)"></i>Token <b>${esc(fmtTokens(tv))}</b></div><div><i style="background:var(--green)"></i>金额 <b>${esc(fmtCost(cv))}</b></div>`;
+      const rect = svg.getBoundingClientRect();
+      const rel = (x / W) * rect.width;
+      tip.style.left = `${Math.max(60, Math.min(rect.width - 60, rel))}px`;
+    });
+    hit.addEventListener("mouseleave", () => {
+      guide.style.display = "none"; tokDot.style.display = "none"; cnyDot.style.display = "none";
+      tip.classList.add("hidden");
+    });
+  });
+}
+
 async function renderEdOverview() {
   const emp = currentEdEmployee;
   if (!emp) return;
@@ -4945,6 +5366,8 @@ async function renderEdOverview() {
   const usage = emp.usage || {};
   const usageTokens = Number(usage.totalTokens) || 0;
   const usageCny = Number(usage.totalCostCny) || 0;
+  const todayTokens = Number(usage.todayTokens) || 0;
+  const todayCny = Number(usage.todayCostCny) || 0;
   const stats = [
     ["状态", emp.status === "active" ? "在线" : emp.status === "idle" ? "停用" : "归档"],
     ["负责岗位", (companyData.roles || []).find((r) => r.id === emp.role)?.label || emp.role || "自定义"],
@@ -4952,14 +5375,19 @@ async function renderEdOverview() {
     ["进行中", myTasks.filter((t) => t.status === "doing").length],
     ["已完成", myTasks.filter((t) => t.status === "done").length],
     ["技能数", (emp.skills || []).length],
+    ["待确认记忆", emp.pendingMemory || 0, "到「记忆」页确认后才生效"],
+    ["今日 Token", `${fmtTokens(todayTokens)}${todayTokens ? " tok" : ""}`, `${fmtTokensFull(todayTokens)} tokens · 今日真实用量`],
+    ["今日金额", fmtCost(todayCny)],
     ["累计 Token", `${fmtTokens(usageTokens)}${usageTokens ? " tok" : ""}`, `${fmtTokensFull(usageTokens)} tokens`],
     ["累计金额", fmtCost(usageCny)],
   ];
   let html = `<div class="overview-grid">${stats.map(([k, v, tip]) => `<div class="ov-stat"${tip ? ` title="${esc(tip)}"` : ""}><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("")}</div>`;
   html += `<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
     <button class="btn btn-sm" onclick='resetEmployeeUsage(${JSON.stringify(emp.id)})'>${icon("refresh")}重置累计用量</button>
-    <span style="font-size:11px;color:var(--text-3)">${usage.resetAt ? `上次重置 ${esc(fmtSessionTime(usage.resetAt))}` : "含会话、群聊 @ 唤醒与群 SOP 任务消耗"}</span>
+    <span style="font-size:11px;color:var(--text-3)">${usage.resetAt ? `上次重置 ${esc(fmtSessionTime(usage.resetAt))}` : "含会话、群聊 @ 唤醒与群 SOP 任务消耗"} · 今日/近30天为会话真实用量，重置不影响</span>
   </div>`;
+  // 近30天用量折线图（今日/累计均来自真实 token，不重置）
+  html += `<div style="margin-top:16px"><h3 class="ed-section-title" style="margin-bottom:6px">近 30 天用量趋势</h3>${empUsageChart(usage.daily)}</div>`;
 
   // 员工级模型基线：可在这里直接改；团队/会话的覆盖不在这里显示，避免误以为被改掉
   const curProvider = emp.model?.provider || "";
@@ -4982,17 +5410,70 @@ async function renderEdOverview() {
   $("#edBody").innerHTML = html;
   $("#edModelProvider").value = curProvider;
   $("#edModelSelect").value = curModel;
+  bindEmpUsageChart();
 }
 
 async function renderEdMemory() {
   const emp = currentEdEmployee;
+  if (!emp) return;
   let items = [];
   try { items = await api(`/api/org/memory/${encodeURIComponent(emp.id)}`); } catch (e) { toast(e.message, "err"); }
+  // 异步期间用户可能已切走 tab 或换了员工，避免旧结果覆盖新页面
+  if (currentEdEmployee !== emp || currentEdTab !== "memory") return;
   const typeLabel = { identity: "身份", preference: "偏好", project: "项目", rule: "规则", feedback: "反馈" };
-  let html = `<h3 class="ed-section-title">长期记忆（${items.length} 条）· 执行任务时自动注入上下文</h3>`;
-  html += items.map((m) => `<div class="mem-item"><span class="mem-type">${esc(typeLabel[m.type] || m.type)}</span><span class="mem-content">${esc(m.content)}</span><button class="icon-btn" onclick="deleteMemory('${esc(emp.id)}','${esc(m.id)}')" title="删除">${icon("trash")}</button></div>`).join("") || `<div class="board-empty">暂无记忆。添加一条让员工记住你或项目的长期信息。</div>`;
+  const srcLabel = {
+    manual: "手动添加", "auto:chat": "对话识别", "auto:approval": "审批记录",
+    "auto:task": "任务验收提取", "auto:group": "群聊纠正", "auto:im": "IM 消息",
+  };
+  const pending = items.filter((m) => m.status === "pending");
+  const active = items.filter((m) => m.status !== "pending");
+  let html = "";
+  if (pending.length) {
+    html += `<div class="mem-pending-box"><h3 class="ed-section-title">待确认记忆（${pending.length} 条）· 采纳后才会注入执行上下文</h3>`;
+    html += pending.map((m) => `<div class="mem-item mem-pending-item">
+      <span class="mem-type">${esc(typeLabel[m.type] || m.type)}</span>
+      <span class="mem-content">${esc(m.content)}${m.conflict ? `<span class="mem-conflict">与已有记忆冲突，请裁决</span>` : ""}<small class="mem-meta">${esc(srcLabel[m.source] || m.source || "自动识别")} · ${esc(fmtSessionTime(m.createdAt))}${m.rationale ? " · " + esc(m.rationale) : ""}</small>
+        <span class="mem-edit" hidden><textarea rows="3">${esc(m.content)}</textarea><button class="btn btn-sm primary" onclick="acceptMemory('${esc(emp.id)}','${esc(m.id)}',this.closest('.mem-edit').querySelector('textarea').value)">保存并采纳</button></span>
+      </span>
+      <span class="mem-actions">
+        <button class="btn btn-sm primary" onclick="acceptMemory('${esc(emp.id)}','${esc(m.id)}')">采纳</button>
+        <button class="btn btn-sm" onclick="toggleMemEdit(this)">编辑</button>
+        <button class="icon-btn" onclick="dismissMemory('${esc(emp.id)}','${esc(m.id)}')" title="忽略">${icon("x")}</button>
+      </span>
+    </div>`).join("");
+    html += `</div>`;
+  } else {
+    html += `<div class="mem-hint">${icon("sparkle")}<span><b>自动沉淀已开启</b> · 暂无待确认记忆。对员工说「记住…」「以后都…」「别再…」，或任务人工验收后，候选会出现在这里；采纳后才会注入执行上下文。</span></div>`;
+  }
+  html += `<h3 class="ed-section-title"${pending.length ? ' style="margin-top:18px"' : ""}>长期记忆（${active.length} 条）· 执行任务时自动注入上下文</h3>`;
+  html += active.map((m) => `<div class="mem-item"><span class="mem-type">${esc(typeLabel[m.type] || m.type)}</span><span class="mem-content">${esc(m.content)}${m.expiresAt && new Date(m.expiresAt).getTime() < Date.now() ? `<span class="mem-expired">已过期 · 不生效</span>` : ""}<small class="mem-meta">${esc(srcLabel[m.source] || m.source || "手动添加")} · ${esc(fmtSessionTime(m.createdAt || m.acceptedAt))}${m.rawContent && m.rawContent !== m.content ? ` · 原话：${esc(m.rawContent)}` : ""}</small></span><span class="mem-actions"><button class="icon-btn" onclick="cleanMemory('${esc(emp.id)}','${esc(m.id)}')" title="整理为规则句">${icon("sparkle")}</button><button class="icon-btn" onclick="deleteMemory('${esc(emp.id)}','${esc(m.id)}')" title="删除">${icon("trash")}</button></span></div>`).join("") || `<div class="board-empty">暂无记忆。添加一条让员工记住你或项目的长期信息。</div>`;
   html += `<div class="mem-add"><select id="newMemType"><option value="rule">规则</option><option value="identity">身份</option><option value="preference">偏好</option><option value="project">项目</option><option value="feedback">反馈</option></select><input id="newMemContent" placeholder="例如：这个项目的 API 都要带 JWT 校验"><button class="btn primary btn-sm" onclick="addMemory()">${icon("plus")}添加</button></div>`;
   $("#edBody").innerHTML = html;
+}
+
+/** 展开/收起候选的内联编辑框 */
+function toggleMemEdit(btn) {
+  const box = btn.closest(".mem-item")?.querySelector(".mem-edit");
+  if (!box) return;
+  box.hidden = !box.hidden;
+  if (!box.hidden) box.querySelector("textarea")?.focus();
+}
+
+/** 采纳候选：可传编辑后的内容；采纳后才进入执行上下文 */
+async function acceptMemory(empId, memId, content) {
+  const body = { unlocked: true, mode: "accept", memId };
+  if (content && content.trim()) body.content = content.trim().slice(0, 4000);
+  try {
+    await api(`/api/org/memory/${encodeURIComponent(empId)}`, { method: "POST", body: JSON.stringify(body) });
+    toast("已加入长期记忆", "ok"); renderEdMemory(); refreshMemoryCenter();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function dismissMemory(empId, memId) {
+  try {
+    await api(`/api/org/memory/${encodeURIComponent(empId)}`, { method: "POST", body: JSON.stringify({ unlocked: true, mode: "dismiss", memId }) });
+    toast("候选已忽略", "ok"); renderEdMemory(); refreshMemoryCenter();
+  } catch (e) { toast(e.message, "err"); }
 }
 
 async function addMemory() {
@@ -5000,14 +5481,118 @@ async function addMemory() {
   if (!content) { toast("请输入记忆内容", "err"); return; }
   try {
     await api(`/api/org/memory/${encodeURIComponent(currentEdEmployee.id)}`, { method: "POST", body: JSON.stringify({ unlocked: true, type: $("#newMemType").value, content }) });
-    toast("记忆已添加", "ok"); renderEdMemory();
+    toast("记忆已添加", "ok"); renderEdMemory(); refreshMemoryCenter();
   } catch (e) { toast(e.message, "err"); }
 }
+/** 把已生效的口语记忆就地整理成规则句（原话保留在条目里） */
+async function cleanMemory(empId, memId) {
+  try {
+    const r = await api(`/api/org/memory/${encodeURIComponent(empId)}`, { method: "POST", body: JSON.stringify({ unlocked: true, mode: "clean", memId }) });
+    toast(r.changed ? "已整理为规则句" : "内容已规范，无需整理", "ok"); renderEdMemory(); refreshMemoryCenter();
+  } catch (e) { toast(e.message, "err"); }
+}
+
 async function deleteMemory(empId, memId) {
   try {
     await api(`/api/org/memory/${encodeURIComponent(empId)}`, { method: "DELETE", body: JSON.stringify({ unlocked: true, memId }) });
-    toast("记忆已删除", "ok"); renderEdMemory();
+    toast("记忆已删除", "ok"); renderEdMemory(); refreshMemoryCenter();
   } catch (e) { toast(e.message, "err"); }
+}
+
+// ---------- 全局记忆中心 ----------
+const MEM_SRC_LABEL = {
+  manual: "手动添加", "auto:chat": "对话识别", "auto:approval": "审批记录",
+  "auto:task": "任务验收提取", "auto:group": "群聊纠正", "auto:im": "IM 消息",
+};
+let memCenterData = null;
+let memCenterFilter = "all";
+
+async function loadMemoryCenter() {
+  const body = $("#memCenterBody");
+  if (body) body.innerHTML = `<div class="skeleton-line" style="margin:18px"></div>`;
+  try {
+    memCenterData = await api("/api/org/memory/all");
+    memoryPendingCount = Number(memCenterData.pending) || 0;
+    refreshMemoryBadge();
+    renderMemoryStats();
+    renderMemoryFilters();
+    renderMemoryCenter();
+  } catch (e) {
+    if (body) body.innerHTML = `<div class="board-empty">加载失败：${esc(e.message)}</div>`;
+  }
+}
+function refreshMemoryCenter() {
+  if ($("#view-memoryCenter")?.classList.contains("active")) loadMemoryCenter();
+}
+function renderMemoryStats() {
+  const d = memCenterData;
+  const el = $("#memStats");
+  if (!el || !d) return;
+  const cards = [
+    { label: "全部记忆", value: d.total, sub: `覆盖 ${d.groups.filter((g) => g.items.length).length} 名员工`, cls: "" },
+    { label: "待确认", value: d.pending, sub: "采纳后才生效", cls: "warn" },
+    { label: "生效中", value: d.active, sub: "已注入执行上下文", cls: "ok" },
+    { label: "已过期", value: d.expired, sub: "保留但不生效", cls: "muted" },
+  ];
+  el.innerHTML = cards.map((c) => `<div class="mem-stat ${c.cls}"><div class="mem-stat-val">${c.value}</div><div class="mem-stat-label">${esc(c.label)}</div><div class="mem-stat-sub">${esc(c.sub)}</div></div>`).join("");
+}
+function renderMemoryFilters() {
+  const el = $("#memFilters");
+  if (!el || !memCenterData) return;
+  const d = memCenterData;
+  const opts = [
+    ["all", `全部 ${d.total}`], ["pending", `待确认 ${d.pending}`],
+    ["active", `生效中 ${d.active}`], ["conflict", `冲突 ${d.conflict}`], ["expired", `已过期 ${d.expired}`],
+  ];
+  el.innerHTML = opts.map(([k, label]) => `<button class="filter-chip ${memCenterFilter === k ? "active" : ""}" onclick="memCenterFilter='${k}';renderMemoryCenter()">${esc(label)}</button>`).join("");
+}
+function renderMemoryCenter() {
+  const body = $("#memCenterBody");
+  if (!body || !memCenterData) return;
+  const q = ($("#memSearch")?.value || "").trim().toLowerCase();
+  const typeLabel = { identity: "身份", preference: "偏好", project: "项目", rule: "规则", feedback: "反馈" };
+  const rows = [];
+  for (const g of memCenterData.groups) {
+    for (const m of g.items) {
+      const pending = m.status === "pending";
+      const expired = m.expired;
+      if (memCenterFilter === "pending" && !pending) continue;
+      if (memCenterFilter === "active" && !m.effective) continue;
+      if (memCenterFilter === "conflict" && !m.conflict) continue;
+      if (memCenterFilter === "expired" && !expired) continue;
+      const hay = [m.content, m.rawContent, g.employeeName, g.role, m.source, typeLabel[m.type] || m.type].join(" ").toLowerCase();
+      if (q && !hay.includes(q)) continue;
+      rows.push({ g, m, pending, expired });
+    }
+  }
+  rows.sort((a, b) => {
+    const rank = (r) => r.pending ? 0 : r.expired ? 2 : 1;
+    return rank(a) - rank(b) || String(b.m.createdAt || "").localeCompare(String(a.m.createdAt || ""));
+  });
+  const countEl = $("#memCount");
+  if (countEl) countEl.textContent = `${rows.length} 条`;
+  if (!rows.length) {
+    body.innerHTML = `<div class="board-empty">没有符合条件的记忆。${memCenterFilter === "pending" ? "目前没有待确认候选，员工记忆都是你手动添加的。" : ""}</div>`;
+    return;
+  }
+  body.innerHTML = rows.map(({ g, m, pending, expired }) => {
+    const status = pending ? `<span class="mem-status pending">待确认</span>` : expired ? `<span class="mem-status expired">已过期</span>` : `<span class="mem-status active">生效中</span>`;
+    const conflict = m.conflict ? `<span class="mem-status conflict">冲突</span>` : "";
+    const actions = pending
+      ? `<button class="btn btn-sm primary" onclick="acceptMemory('${esc(g.employeeId)}','${esc(m.id)}')">采纳</button><button class="btn btn-sm" onclick="dismissMemory('${esc(g.employeeId)}','${esc(m.id)}')">忽略</button>`
+      : `<button class="icon-btn" onclick="cleanMemory('${esc(g.employeeId)}','${esc(m.id)}')" title="整理为规则句">${icon("sparkle")}</button>`;
+    const meta = `${esc(MEM_SRC_LABEL[m.source] || m.source || "手动")} · ${esc(fmtSessionTime(m.createdAt || m.acceptedAt))}${m.rawContent && m.rawContent !== m.content ? ` · 原话：${esc(m.rawContent)}` : ""}`;
+    return `<div class="mc-center-row ${pending ? "is-pending" : ""}">
+      <div class="mem-row-head">
+        <span class="mem-emp">${esc(g.employeeName || g.employeeId)}</span>
+        <span class="mem-type">${esc(typeLabel[m.type] || m.type)}</span>
+        ${status}${conflict}
+        <span class="mem-row-actions">${actions}<button class="icon-btn" onclick="deleteMemory('${esc(g.employeeId)}','${esc(m.id)}')" title="删除">${icon("trash")}</button></span>
+      </div>
+      <div class="mem-row-content">${esc(m.content)}</div>
+      <div class="mem-row-meta">${meta}</div>
+    </div>`;
+  }).join("");
 }
 
 async function renderEdSkills() {
@@ -5130,6 +5715,8 @@ async function renderEdChat() {
   }
   $("#edBody").innerHTML = `<div class="ed-chat"><div class="ed-chat-stream" id="edChatStream"><div class="chat-welcome">${icon("sparkle")}<p>与 ${esc(emp.name)} 对话</p></div></div><div class="ed-chat-input"><input id="edChatInput" placeholder="给 ${esc(emp.name)} 派活或提问…" onkeydown="if(event.key==='Enter')edSend()"><button class="btn primary" onclick="edSend()">${icon("zap")}发送</button></div></div>`;
   stopEdChat();
+  // 反向兜底：会话中心若正连着同一文件，先关掉，避免员工工作台对话时同 file 两条 SSE 导致消息翻倍
+  if (chatFile === file && chatES) { try { chatES.close(); } catch {} chatES = null; chatFile = null; }
   edES = new EventSource(`/api/chat/stream?file=${encodeURIComponent(file)}`);
   edES.addEventListener("user_echo", (e) => { const d = JSON.parse(e.data); edAppend("user", d.text); });
   edES.addEventListener("delta", (e) => {
@@ -6168,6 +6755,8 @@ async function confirmSopStart() {
 // 自主工作（定时巡检）每轮都会建一张任务卡，日积月累会把人工任务淹没。
 // 看板分三个视图：人工任务（默认）/ 自主工作（运行记录）/ 全部（原样）。
 const TASK_SCOPE_KEY = "pi-admin-task-scope";
+const TASK_DAYS_KEY = "pi-admin-task-recent-days";
+const TASK_DAYS_DEFAULT = "14";
 const TASK_SCOPES = ["human", "auto", "all"];
 const AUTO_BAD_STATUS = ["timeout", "failed", "cancelled", "aborted", "blocked"];
 let taskScope = "human";
@@ -6287,7 +6876,20 @@ function taskFiltered() {
     return true;
   });
 }
-function clearRecentDays() { const el = $("#taskRecentDays"); if (el) { el.value = ""; renderBoard(); } }
+function clearRecentDays() { const el = $("#taskRecentDays"); if (el) { el.value = ""; saveTaskDays(); renderBoard(); } }
+/** 终态任务天数：刷新后保留上次选择，未设置过则用默认 14 天 */
+function loadTaskDays() {
+  const el = $("#taskRecentDays");
+  if (!el) return;
+  let saved = null;
+  try { saved = localStorage.getItem(TASK_DAYS_KEY); } catch {}
+  el.value = saved === null ? TASK_DAYS_DEFAULT : saved;
+}
+function saveTaskDays() {
+  const el = $("#taskRecentDays");
+  if (!el) return;
+  try { localStorage.setItem(TASK_DAYS_KEY, el.value); } catch {}
+}
 function renderBoard() {
   const board = $("#taskBoard");
   if (!board) return;
@@ -6314,7 +6916,12 @@ function renderBoard() {
 }
 function toggleTaskFilters() { const bar = $("#taskFilterBar"); bar.style.display = bar.style.display === "none" ? "flex" : "none"; }
 function resetTaskFilters() { $("#taskFilterAssignee").value = ""; $("#taskFilterPriority").value = ""; $("#taskFilterKeyword").value = ""; renderBoard(); }
-["taskFilterAssignee","taskFilterPriority","taskFilterKeyword","taskRecentDays"].forEach((id) => document.addEventListener("input", (e) => { if (e.target.id === id) renderBoard(); }));
+["taskFilterAssignee","taskFilterPriority","taskFilterKeyword","taskRecentDays"].forEach((id) => document.addEventListener("input", (e) => {
+  if (e.target.id !== id) return;
+  if (id === "taskRecentDays") saveTaskDays();
+  renderBoard();
+}));
+loadTaskDays();
 
 function openTaskModal(id = "") {
   loadCompany().then(() => {
@@ -6426,9 +7033,26 @@ async function runTask(id) {
   try { await api(`/api/org/tasks/${encodeURIComponent(id)}/run`, { method: "POST", body: JSON.stringify({ unlocked: true }) }); toast("任务已开始执行，可在协作中心看实时汇报", "ok"); connectOrgEvents(); closeTaskDetail(); loadTasks(); }
   catch (e) { toast(e.message, "err"); }
 }
+/** 任务验收后：用全局精简总结模型从任务卡 + 人工验收意见提炼候选记忆。
+ * 失败静默（服务未重启/模型不可用都不影响验收主流程），候选需到员工工作台确认。 */
+async function triggerMemoryExtract(taskId, note) {
+  const model = summaryModelParams() || {};
+  try {
+    const r = await api("/api/org/memory/extract", {
+      method: "POST",
+      body: JSON.stringify({ unlocked: true, taskId, note, ...model }),
+    });
+    if (r && r.added > 0) toast(`已识别 ${r.added} 条待确认记忆，到员工工作台「记忆」页确认`, "ok");
+  } catch {}
+}
+
 async function transitionTask(id, status, note) {
-  try { await api(`/api/org/tasks/${encodeURIComponent(id)}/transition`, { method: "POST", body: JSON.stringify({ unlocked: true, status, note }) }); toast(`状态已更新：${taskStatusLabel(status)}`, "ok"); closeTaskDetail(); loadTasks(); }
-  catch (e) { toast(e.message, "err"); }
+  try {
+    await api(`/api/org/tasks/${encodeURIComponent(id)}/transition`, { method: "POST", body: JSON.stringify({ unlocked: true, status, note }) });
+    toast(`状态已更新：${taskStatusLabel(status)}`, "ok"); closeTaskDetail(); loadTasks();
+    // 只有人工验收通过才提炼；返工/取消不触发，避免无意义消耗
+    if (status === "done") triggerMemoryExtract(id, note);
+  } catch (e) { toast(e.message, "err"); }
 }
 
 // ---------- 协作中心 ----------
@@ -6754,6 +7378,7 @@ document.addEventListener("keydown", (e) => {
     else if (!$("#setDefaultModal").classList.contains("hidden")) closeSetDefault();
     else if (!$("#employeeChatModal").classList.contains("hidden")) closeEmployeeChat();
     else if (!$("#retentionConfirmModal").classList.contains("hidden")) closeRetentionConfirm();
+    else if (!$("#backupCleanupModal").classList.contains("hidden")) closeBackupCleanupConfirm();
     else if ($("#butlerFloat") && !$("#butlerFloat").classList.contains("hidden")) closeButlerFloat();
     else if (document.body.classList.contains("focus-mode")) toggleFocusMode(false);
     return;
@@ -6807,6 +7432,7 @@ const bfState = {
   streamEl: null, streamText: "", toolRecords: [], runTools: null,
   model: null, usage: null, costCny: 0, costLabels: new Set(),
   reconnectTimer: null,
+  thinkingEl: null,   // 「正在思考」占位气泡：点发送到首个正文之间显示
 };
 
 function bfBox() { return $("#butlerFloat"); }
@@ -6850,6 +7476,33 @@ function bfBubble(role, text, meta = "", rich = false) {
   bfMessages().appendChild(wrap);
   bfScroll();
   return wrap;
+}
+
+/**
+ * 管家「正在思考」占位气泡：与会话中心一致，点发送后立刻显示，
+ * 模型思考阶段（无正文 delta）不再空白。首个正文到达时由 bfHideThinking 移除。
+ */
+function bfShowThinking() {
+  if (bfState.thinkingEl?.isConnected) return;
+  if (bfState.streamEl) return; // 已有正在输出的气泡（steer 排队场景），不重复占位
+  const el = bfBubble("assistant", "");
+  if (!el) return;
+  const textEl = el.querySelector(".chat-msg-text");
+  textEl.classList.add("chat-thinking");
+  textEl.innerHTML = `<span class="ct-dots"><i></i><i></i><i></i></span><span class="ct-label">正在思考…</span>`;
+  bfState.thinkingEl = el;
+  bfScroll();
+}
+/** 移除占位（首个正文 / 结束 / 报错 / 重连 / 断开） */
+function bfHideThinking() {
+  try { bfState.thinkingEl?.remove(); } catch {}
+  bfState.thinkingEl = null;
+}
+/** 思考阶段工具调用时更新占位文案 */
+function bfThinkingStep(name) {
+  if (!bfState.thinkingEl?.isConnected) return;
+  const label = bfState.thinkingEl.querySelector(".ct-label");
+  if (label) label.textContent = name ? `正在执行 ${name}…` : "正在思考…";
 }
 
 /** 历史过程块折叠：与会话中心一致的多步骤合并规则 */
@@ -6929,6 +7582,7 @@ function bfSetRunning(running) {
 }
 function bfDisconnect() {
   if (bfState.es) { try { bfState.es.close(); } catch {} bfState.es = null; }
+  bfHideThinking();
   bfState.streamEl = null;
   bfState.streamText = "";
   bfState.toolRecords = [];
@@ -6999,6 +7653,7 @@ async function bfConnect(file) {
       bfMarkReconnecting();
     });
     es.addEventListener("process_exit", () => {
+      bfHideThinking();
       bfSetRunning(false);
       bfMarkReconnecting();
     });
@@ -7021,6 +7676,7 @@ async function bfConnect(file) {
     es.addEventListener("delta", (ev) => {
       const d = JSON.parse(ev.data);
       if (!d.text) return;
+      bfHideThinking(); // 正文开始，移除「正在思考」占位
       bfState.streamText += d.text;
       if (!bfState.streamEl) {
         bfState.runTools = null; // 正文开始：定型此前的工具折叠条
@@ -7033,6 +7689,7 @@ async function bfConnect(file) {
       const d = JSON.parse(ev.data);
       const name = d.name || "tool", phase = d.phase || "start";
       if (phase === "start") {
+        bfThinkingStep(name); // 占位文案更新为「正在执行 xxx…」，避免长工具调用像卡死
         bfState.toolRecords.push({ name, detail: chatToolDetail(d.args), phase: "running", isError: false });
       } else {
         for (let i = bfState.toolRecords.length - 1; i >= 0; i--) {
@@ -7047,6 +7704,7 @@ async function bfConnect(file) {
     });
     es.addEventListener("message_end", (ev) => {
       const d = JSON.parse(ev.data);
+      bfHideThinking(); // 收到结束事件即清理占位（正常/失败都走这里）
       if (d.text && bfState.streamEl) bfState.streamEl.querySelector(".chat-msg-text").innerHTML = richMessage(d.text);
       else if (!d.text && bfState.streamEl) bfState.streamEl.remove();
       if (d.usage) {
@@ -7058,6 +7716,7 @@ async function bfConnect(file) {
       bfState.streamEl = null; bfState.streamText = "";
     });
     es.addEventListener("run_end", () => {
+      bfHideThinking();
       if (bfState.streamEl && !bfState.streamEl.querySelector(".chat-msg-text").textContent.trim()) bfState.streamEl.remove();
       bfState.streamEl = null; bfState.streamText = "";
       bfSetRunning(false);
@@ -7066,6 +7725,7 @@ async function bfConnect(file) {
       const d = JSON.parse(ev.data);
       const text = String(d.text || "");
       if (/EPERM|operation not permitted/i.test(text) && /\.lock|rmdir|unlink/i.test(text)) {
+        bfHideThinking();
         box.innerHTML = `<div class="bf-welcome"><svg class="icon"><use href="#i-circle-alert"/></svg>
           <h3>无法启动 Pi</h3><p>运行环境拦截了锁文件删除。请先重启管理端；若仍出现，再用普通终端启动后刷新本页。</p></div>`;
         bfSetStatus("err", "环境拦截");
@@ -7076,6 +7736,7 @@ async function bfConnect(file) {
       let msg = "出错了";
       try { msg = JSON.parse(ev.data).message || msg; } catch {}
       toast(msg, "err");
+      bfHideThinking();
       bfSetRunning(false);
     });
     es.onerror = () => bfMarkReconnecting();
@@ -7198,6 +7859,7 @@ const MC_KIND = {
   confirm: { color: "var(--amber)",  label: "待确认" },
   approval:{ color: "var(--amber)",  label: "待审批" },
   mention: { color: "var(--purple)", label: "群聊@我" },
+  memory:  { color: "var(--amber)",  label: "待确认记忆" },
   info:    { color: "var(--cyan)",   label: "通知" },
 };
 function mcAgo(at) {
@@ -7394,6 +8056,7 @@ async function mcNavigate(m) {
       await openGroupChat(m.groupId, "modal", m.chatId || MAIN_CHAT_ID);
       return;
     }
+    if (m.kind === "memory") { switchTab("memoryCenter"); return; }
     if (m.taskId) { await mcGotoTask(m.taskId, { taskTitle: m.taskTitle }); return; }
     if (m.file) { await openTaskSession(m.file, m.title || "会话", "jump"); }
   } catch (e) { toast(e.message, "err"); }
@@ -7560,6 +8223,7 @@ async function butlerFloatSend() {
     });
     bfState.toolRecords = []; bfState.runTools = null; // 新一轮：清空工具记录
     bfSetRunning(true);
+    bfShowThinking(); // 立刻给「正在思考」反馈，消除思考阶段空白感
   } catch (e) {
     toast(e.message, "err");
     input.value = message;
@@ -7838,10 +8502,119 @@ async function applyImportItems() {
   } catch (e) { toast(e.message, "err"); }
 }
 
+// ---------- 服务级休眠：释放 Pi 子进程与调度器，保留 HTTP 壳 ----------
+let hibernating = false;
+
+/** 根据后端状态同步休眠 UI（顶栏按钮图标/标题、侧栏文案、横幅、状态灯） */
+function applyHibernateUI(on) {
+  hibernating = on;
+  const btn = $("#hibernateBtn"), banner = $("#hibernateBanner"), nav = $("#hibernateNav");
+  const label = nav?.querySelector(".hibernate-label");
+  if (btn) {
+    btn.querySelector("use").setAttribute("href", on ? "#i-play" : "#i-pause");
+    btn.title = on ? "结束休眠：恢复定时任务与 Pi 子进程" : "休眠：释放 Pi 子进程与定时任务，节省系统资源";
+    btn.classList.toggle("is-hibernating", on);
+  }
+  if (banner) banner.classList.toggle("hidden", !on);
+  if (label) label.textContent = on ? "结束休眠" : "休眠服务";
+  if (nav) nav.querySelector("use")?.setAttribute("href", on ? "#i-play" : "#i-pause");
+  const dot = document.querySelector(".status-pill .dot");
+  const statusText = $("#statusText");
+  if (dot) { dot.classList.toggle("ok", !on); dot.classList.toggle("warn", on); }
+  if (statusText) statusText.textContent = on ? "已休眠" : "已连接";
+}
+
+async function syncHibernateState() {
+  try {
+    const h = await api("/api/health");
+    applyHibernateUI(!!h.hibernating);
+  } catch {}
+}
+
+async function toggleHibernate() {
+  if (hibernating) {
+    // 唤醒：直接执行
+    try {
+      const r = await api("/api/wake", { method: "POST", body: JSON.stringify({}) });
+      applyHibernateUI(false);
+      toast(r.note || "已唤醒", "ok");
+      // 唤醒后若正打开着某条会话，补建其实时连接（休眠期间只看历史、未建 SSE）
+      if (chatFile) {
+        try {
+          const cur = sessionsCache.find((s) => s.file === chatFile);
+          viewSession(chatFile, cur ? (cur.name || cur.title) : chatSessionName);
+        } catch {}
+      }
+    } catch (e) { toast(e.message, "err"); }
+    return;
+  }
+  // 休眠：确认后执行
+  const ok = await appConfirm({
+    tone: "info", icon: "pause",
+    title: "进入休眠",
+    subtitle: "释放系统资源",
+    message: "将关闭所有 Pi 子进程并暂停定时任务，大幅降低 CPU / 内存占用。页面保持可用，随时可点「结束休眠」恢复。",
+    detail: "注意：正在执行的任务会被中断。",
+    safe: false,
+    okText: "进入休眠",
+  });
+  if (!ok) return;
+  try {
+    const r = await api("/api/hibernate", { method: "POST", body: JSON.stringify({}) });
+    // 先主动关掉当前 SSE，避免后端关闭子进程后收到 error/process_exit 弹「出错了」
+    if (chatES) { try { chatES.close(); } catch {} chatES = null; }
+    applyHibernateUI(true);
+    chatSetStatus("warn", "休眠中");
+    toast(r.note || "已休眠，资源已释放", "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+
 // ---------- 一键重启 ----------
 let restartPolling = null;
 
+/** 重启前统计运行中任务：对话任务 / 自动任务。数据取 /api/org/full 的 running + tasks，
+ *  分类口径与后端 executeTask 一致——触发器扫描那次(triggerId/source=trigger)算自动任务，
+ *  它派出的工单/群聊回应/SOP 等一律算对话任务。 */
+async function loadRunningSummary() {
+  const badge = $("#rrBadge"), chatNum = $("#rrChatNum"), autoNum = $("#rrAutoNum"), detail = $("#rrDetail");
+  if (!badge) return;
+  const isAuto = (t) => !!(t?.triggerId || t?.source === "trigger");
+  try {
+    const full = await api("/api/org/full");
+    const runningIds = new Set(full.running || []);
+    const running = (full.tasks || []).filter((t) => runningIds.has(t.id));
+    const auto = running.filter(isAuto), chat = running.filter((t) => !isAuto(t));
+    chatNum.textContent = String(chat.length);
+    autoNum.textContent = String(auto.length);
+    const total = running.length;
+    if (total === 0) {
+      badge.textContent = "空闲 · 可安全重启";
+      badge.className = "rr-badge ok";
+      detail.classList.add("hidden");
+      detail.innerHTML = "";
+    } else {
+      badge.textContent = `${total} 个任务执行中`;
+      badge.className = "rr-badge warn";
+      detail.innerHTML = running.map((t) => {
+        const a = isAuto(t);
+        const who = t.assignee ? (full.employees || []).find((e) => e.id === t.assignee)?.name || "" : "";
+        return `<div class="rr-item"><span class="rr-kind ${a ? "auto" : "chat"}">${a ? "自动" : "对话"}</span><span class="rr-item-title" title="${esc(t.title || t.id)}">${esc(t.title || t.id)}</span>${who ? `<span class="rr-item-who">${esc(who)}</span>` : ""}</div>`;
+      }).join("");
+      detail.classList.remove("hidden");
+    }
+  } catch {
+    badge.textContent = "检测失败";
+    badge.className = "rr-badge err";
+    chatNum.textContent = "—";
+    autoNum.textContent = "—";
+    detail.classList.add("hidden");
+  }
+}
+
 async function openRestartModal() {
+  // 重置上一次的状态，避免弹窗刚打开时显示旧数字
+  const badge = $("#rrBadge");
+  if (badge) { badge.textContent = "正在检测…"; badge.className = "rr-badge"; }
   try {
     const h = await api("/api/health");
     $("#restartPid").textContent = `PID ${h.pid}`;
@@ -7851,6 +8624,7 @@ async function openRestartModal() {
     $("#restartStarted").textContent = "—";
   }
   $("#restartModal").classList.remove("hidden");
+  loadRunningSummary(); // 异步填充，不阻塞弹窗打开
 }
 
 function closeRestartModal() {
@@ -8075,7 +8849,9 @@ loadOverview()
     if (focusOn) toggleFocusMode(true);
     renderCommands();
     connectOrgEvents();
+    syncHibernateState(); // 恢复休眠状态 UI（刷新页面后仍正确显示）
     loadUIExtensions(); // 技能包 UI 扩展点，供会话消息按钮使用
     try { mcRefreshBadge(); } catch {}
+    try { bootstrapMemoryPending(); } catch {}
   })
   .catch((e) => toast(`连接失败：${e.message}`, "err"));
