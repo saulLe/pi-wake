@@ -23,6 +23,8 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { createDbGateway } from "./db-gateway.mjs";
 import { fetchRemoteModels } from "./remote-models.mjs";
+import { fetchProviderBalance } from "./provider-balance.mjs";
+import { createPiPackageManager } from "./pi-packages.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(__dirname, "public");
@@ -98,6 +100,214 @@ const ORG_GROUP_CHATS_FILE = join(ORG_DIR, "group-chats.json");
 const ORG_EMPLOYEE_USAGE_FILE = join(ORG_DIR, "employee-usage.json");
 // UI 扩展点清单：技能包/插件可向会话消息贡献按钮（纯声明式配置，手动编辑）
 const ORG_UI_EXTENSIONS_FILE = join(ORG_DIR, "ui-extensions.json");
+// 精简结论缓存：按消息 ID 落盘，刷新后回填；独立于 Pi 会话文件，不进入模型上下文
+const ORG_SUMMARIES_FILE = join(ORG_DIR, "summaries.json");
+const SUMMARY_CACHE_MAX = 500;
+// macOS 原生系统通知：服务端直发，不依赖浏览器/WebView 授权（Pi Admin.app 是 WKWebView 壳，网页 Notification 权限受限）
+// 图标方案：项目内 Pi Notify Icon.app（Swift，NSUserNotification）承载 Pi Admin 图标；
+// 早期 AppleScript applet 版本在本机投递不稳定，已弃用；助手缺失时回退 osascript。
+const ORG_NATIVE_NOTIFY_FILE = join(ORG_DIR, "native-notify.json");
+const PI_NOTIFY_APP = join(__dirname, "Pi Notify Icon.app");
+const PI_NOTIFY_EXEC = join(PI_NOTIFY_APP, "Contents/MacOS/pi-notify");
+// 点击系统通知时助手回传服务端并唤起这个 app；只读启动，不修改 Pi Admin.app 本身。
+const PI_ADMIN_APP = join(homedir(), "Applications", "Pi Admin.app");
+const NATIVE_NOTIFY_DEFAULTS = {
+  enabled: false,
+  sound: true,
+  when: "background", // 全局提醒时机：页面在前台时不打扰；前端实时上报可见性
+  events: { done: true, failed: true, confirm: true, approval: true, info: true, message: true },
+  // 自主/例行任务独立策略：默认只报异常，例行完成与例行回复不打扰
+  auto: { enabled: true, events: { done: false, failed: true, confirm: true, approval: true, info: false, message: false } },
+};
+const NATIVE_NOTIFY_EVENTS = { done: "任务完成", failed: "任务失败 / 受阻", confirm: "待我确认", approval: "待我审批", info: "其它提醒", message: "员工回复" };
+const NATIVE_NOTIFY_EVENT_KEYS = Object.keys(NATIVE_NOTIFY_EVENTS);
+/** 提醒时机取值：空串表示跟随全局，否则 always / background */
+function normalizeNotifyWhen(v) { return v === "always" || v === "background" ? v : ""; }
+function cleanNotifyWhenMap(src) {
+  const out = {};
+  if (src && typeof src === "object") {
+    for (const k of NATIVE_NOTIFY_EVENT_KEYS) {
+      const w = normalizeNotifyWhen(src[k]);
+      if (w) out[k] = w;
+    }
+  }
+  return out;
+}
+const nativeNotifySeen = new Map(); // kind+taskId+正文 → 时间，短时去重避免同一事件刷屏
+let nativeNotifyPageForeground = false; // 前端上报：是否有 Pi Admin 页面正被看到（默认按后台处理）
+let pendingNotifyClick = null; // 通知点击时 app 可能还没打开：暂存目标，前端连上后补跳
+function readSummaryCache() {
+  const v = readJsonSafe(ORG_SUMMARIES_FILE, {});
+  return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+}
+function writeSummaryCacheEntry(key, entry) {
+  const all = readSummaryCache();
+  all[String(key)] = entry;
+  const keys = Object.keys(all);
+  if (keys.length > SUMMARY_CACHE_MAX) {
+    keys.sort((a, b) => (all[a].at || 0) - (all[b].at || 0));
+    for (const k of keys.slice(0, keys.length - SUMMARY_CACHE_MAX)) delete all[k];
+  }
+  writeJson(ORG_SUMMARIES_FILE, all);
+}
+/** 删除指定摘要 key（会话/群聊删除时级联清理，避免孤儿条目） */
+function deleteSummaryCacheKeys(keys) {
+  const all = readSummaryCache();
+  let removed = 0;
+  for (const k of keys) {
+    const key = String(k || "");
+    if (key && Object.prototype.hasOwnProperty.call(all, key)) { delete all[key]; removed++; }
+  }
+  if (removed) writeJson(ORG_SUMMARIES_FILE, all);
+  return removed;
+}
+/** 按 scope 清理摘要：chat:<jsonl路径> 的 key 与 scope 都带完整路径；不会误删其它会话 */
+function deleteSummaryCacheByScope(scope) {
+  const s = String(scope || "");
+  if (!s) return 0;
+  const all = readSummaryCache();
+  let removed = 0;
+  for (const [k, v] of Object.entries(all)) {
+    if (k.startsWith(`${s}:`) || (v && typeof v === "object" && v.scope === s)) {
+      delete all[k]; removed++;
+    }
+  }
+  if (removed) writeJson(ORG_SUMMARIES_FILE, all);
+  return removed;
+}
+/** 与前端 summaryTextKey 保持一致：群聊无 msg.id 时用它兜底 key */
+function summaryTextKey(scope, text) {
+  const s = String(text || "").trim();
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = (((h << 5) + h) ^ s.charCodeAt(i)) >>> 0;
+  return `${String(scope || "")}:${s.length}:${h.toString(36)}`;
+}
+
+// ---------- macOS 原生系统通知 ----------
+function readNativeNotifyCfg() {
+  const v = readJsonSafe(ORG_NATIVE_NOTIFY_FILE, {});
+  const cfg = {
+    enabled: !!v.enabled,
+    sound: v.sound !== false,
+    when: v.when === "always" ? "always" : "background",
+    events: { ...NATIVE_NOTIFY_DEFAULTS.events },
+    eventWhen: cleanNotifyWhenMap(v.eventWhen),
+    auto: { enabled: v.auto?.enabled !== false, events: { ...NATIVE_NOTIFY_DEFAULTS.auto.events }, eventWhen: cleanNotifyWhenMap(v.auto?.eventWhen) },
+  };
+  if (v.events && typeof v.events === "object") {
+    for (const k of Object.keys(cfg.events)) {
+      if (typeof v.events[k] === "boolean") cfg.events[k] = v.events[k];
+    }
+  }
+  if (v.auto?.events && typeof v.auto.events === "object") {
+    for (const k of Object.keys(cfg.auto.events)) {
+      if (typeof v.auto.events[k] === "boolean") cfg.auto.events[k] = v.auto.events[k];
+    }
+  }
+  return cfg;
+}
+function writeNativeNotifyCfg(cfg) {
+  const eventKeys = Object.keys(NATIVE_NOTIFY_DEFAULTS.events);
+  const clean = {
+    enabled: !!cfg.enabled,
+    sound: cfg.sound !== false,
+    when: cfg.when === "always" ? "always" : "background",
+    events: Object.fromEntries(eventKeys.map((k) => [k, cfg.events?.[k] !== false])),
+    eventWhen: cleanNotifyWhenMap(cfg.eventWhen),
+    auto: {
+      enabled: cfg.auto?.enabled !== false,
+      events: Object.fromEntries(eventKeys.map((k) => [
+        k,
+        typeof cfg.auto?.events?.[k] === "boolean" ? cfg.auto.events[k] : NATIVE_NOTIFY_DEFAULTS.auto.events[k],
+      ])),
+      eventWhen: cleanNotifyWhenMap(cfg.auto?.eventWhen),
+    },
+    updatedAt: now(),
+  };
+  writeJson(ORG_NATIVE_NOTIFY_FILE, clean);
+  return clean;
+}
+/** AppleScript 字符串转义：反斜杠、双引号、换行，避免注入与语法错误 */
+function osaQuote(s) {
+  return String(s ?? "").replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/[\r\n]+/g, " ").slice(0, 180);
+}
+/**
+ * 真正发出一条 macOS 通知。优先用 Swift 助手（Pi Admin 图标）；
+ * 助手缺失或启动失败时回退 osascript（脚本图标），保证一定能弹。
+ */
+function sendMacOsNotification(title, body, sound, payload = null) {
+  if (process.platform === "darwin" && existsSync(PI_NOTIFY_EXEC)) {
+    try {
+      // 第 4/5/6 个参数：点击回传内容、服务端地址、需要唤起的 app。
+      // 助手收不到点击时只短驻；收到点击后 POST /api/native-notify/click 并 focus app。
+      const args = [
+        String(title), String(body), sound ? "1" : "0",
+        JSON.stringify(payload && typeof payload === "object" ? payload : {}),
+        `http://127.0.0.1:${PORT}`,
+        PI_ADMIN_APP,
+      ];
+      const child = spawn(PI_NOTIFY_EXEC, args, { stdio: "ignore", detached: true });
+      child.on("error", () => {});
+      child.unref();
+      return true;
+    } catch {}
+  }
+  try {
+    const script = `display notification "${osaQuote(body)}" with title "${osaQuote(title)}"${sound ? ' sound name "Ping"' : ""}`;
+    const child = spawn("osascript", ["-e", script], { stdio: "ignore", detached: true });
+    child.on("error", () => {});
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+/** 自主/例行任务判定：定时触发、群聊回应、SOP 流转，或事件显式标记 auto/autoDone */
+function isRoutineTaskForNotify(taskId, data = {}) {
+  if (data.auto === true || data.autoDone === true) return true;
+  if (!taskId) return false;
+  const t = listOrgTasks().find((x) => String(x.id) === String(taskId));
+  if (!t) return false;
+  return t.source === "trigger" || t.source === "group_chat" || t.source === "sop";
+}
+/**
+ * 发一条 macOS 系统通知。服务端直发，浏览器/桌面壳关掉也能收到（只要服务在跑）。
+ * @param {boolean} opts.auto 来自自主/例行任务，走独立的 auto 事件策略
+ * @returns {boolean} 是否成功拉起 osascript
+ */
+function nativeNotify(kind, title, body, dedupeKey = "", force = false, opts = {}) {
+  try {
+    if (process.platform !== "darwin") return false;
+    const cfg = readNativeNotifyCfg();
+    if (!force && !cfg.enabled) return false;
+    const k = String(kind || "info");
+    const auto = !!opts.auto;
+    const useAuto = auto && cfg.auto?.enabled !== false;
+    const events = useAuto ? cfg.auto.events : cfg.events;
+    if (!force && events[k] === false) return false;
+    // 单个事件可覆盖全局提醒时机；未设置（空）时跟随全局
+    const override = normalizeNotifyWhen(useAuto ? cfg.auto?.eventWhen?.[k] : cfg.eventWhen?.[k]);
+    const when = override || cfg.when;
+    if (!force && when === "background" && nativeNotifyPageForeground) return false;
+    const key = dedupeKey ? (auto ? `auto:${dedupeKey}` : dedupeKey) : "";
+    if (key) {
+      const t = Date.now();
+      if (t - (nativeNotifySeen.get(key) || 0) < 8000) return false; // 8 秒内同 key 不重复
+      nativeNotifySeen.set(key, t);
+      if (nativeNotifySeen.size > 300) {
+        for (const [k2, at] of nativeNotifySeen) if (t - at > 60000) nativeNotifySeen.delete(k2);
+      }
+    }
+    const payload = {
+      kind: k,
+      ...(opts.target ? { target: opts.target } : {}),
+      ...(opts.taskId ? { taskId: String(opts.taskId).slice(0, 80) } : {}),
+    };
+    return sendMacOsNotification(title, body, cfg.sound, payload);
+  } catch {
+    return false;
+  }
+}
 // 数据库网关：数据源配置 / 审核 / 查询审计 / MCP 工具（凭据只留服务端）
 const DB_MCP_SERVER = join(__dirname, "db-mcp-server.mjs");
 /** SQL 事件补上可读身份与会话定位：chat:<短id> / task:<id> → 员工名 + 会话文件 */
@@ -135,9 +345,13 @@ const dbGateway = createDbGateway({
     try { orgBroadcast("sql_event", evt); } catch {}
     if ((evt.phase === "rejected" || evt.phase === "failed") && evt.notify !== false) {
       try {
+        // rejected = 安全校验拦截；failed = 校验通过但连接/语法/超时出错。文案必须区分，
+        // 否则合法的 SELECT 1 连接失败也会被记成「非法 SQL 已被拦截」。
+        const verb = evt.phase === "rejected" ? "执行非法 SQL 已被拦截" : "执行 SQL 失败";
         appendOrgMessage({
           id: genId("msg"), channel: "org-events", from: "system", to: "",
-          type: "sql_alert", body: `${evt.employeeName || evt.actor || "管理员"} 在「${evt.dataSourceName}」执行非法 SQL 已被拦截：${evt.sql || ""}${evt.error ? `｜${evt.error}` : ""}`.slice(0, 1200),
+          type: "sql_alert", body: `${evt.employeeName || evt.actor || "管理员"} 在「${evt.dataSourceName}」${verb}：${evt.sql || ""}${evt.error ? `｜${evt.error}` : ""}`.slice(0, 1200),
+          phase: evt.phase,
           ref: evt.sqlId || "", createdAt: evt.at || now(), sqlId: evt.sqlId, actor: evt.actor,
           employeeName: evt.employeeName, sessionFile: evt.sessionFile || "",
           dataSourceName: evt.dataSourceName, env: evt.env, sql: evt.sql, error: evt.error,
@@ -1026,7 +1240,12 @@ function runSessionRetention(reason = "manual") {
       if (!safePath(x.file) || !existsSync(x.file)) continue;
       unlinkSync(x.file);
       deleted++; freedBytes += x.bytes;
-      files.push({ file: x.file, bytes: x.bytes, idleDays: Math.round((Date.now() - x.mtimeMs) / 86400000) });
+      let summaryRemoved = 0, summaryErr = "";
+      try { summaryRemoved = deleteSummaryCacheByScope(`chat:${x.file}`); } catch (e) { summaryErr = e.message; }
+      files.push({
+        file: x.file, bytes: x.bytes, idleDays: Math.round((Date.now() - x.mtimeMs) / 86400000),
+        summaryRemoved, ...(summaryErr ? { summaryCleanupError: summaryErr } : {}),
+      });
     } catch (e) {
       files.push({ file: x.file, error: e.message });
     }
@@ -2398,13 +2617,29 @@ function deleteGroupChatCascade(groupId, chatId) {
   const chat = getGroupChat(groupId, c);
   if (!chat) throw Object.assign(new Error("群聊会话不存在"), { status: 404 });
   const channel = groupChatChannel(groupId, c);
-  // 消息：重写 JSONL，剔除该频道
+  // 消息：重写 JSONL，剔除该频道；同时收集被删消息的摘要 key（群聊按 msg.id / 正文指纹两种形式）
+  const summaryKeys = [];
   if (existsSync(ORG_MESSAGES_FILE)) {
-    const keep = readFileSync(ORG_MESSAGES_FILE, "utf8").split("\n").filter(Boolean)
-      .filter((line) => { try { return JSON.parse(line).channel !== channel; } catch { return true; } });
+    const lines = readFileSync(ORG_MESSAGES_FILE, "utf8").split("\n").filter(Boolean);
+    const keep = [];
+    for (const line of lines) {
+      let m = null;
+      try { m = JSON.parse(line); } catch {}
+      if (m && m.channel === channel) {
+        if (m.id) summaryKeys.push(`group:${m.id}`);
+        const body = String(m.body || "");
+        if (body.trim()) {
+          const fb = summaryTextKey(`group:${groupId}`, body);
+          summaryKeys.push(fb, `group:${fb}`);
+        }
+        continue;
+      }
+      keep.push(line); // 解析失败的行原样保留，行为与旧逻辑一致
+    }
     mkdirSync(dirname(ORG_MESSAGES_FILE), { recursive: true });
     writeFileSync(ORG_MESSAGES_FILE, keep.length ? keep.join("\n") + "\n" : "", "utf8");
   }
+  const summaryRemoved = summaryKeys.length ? deleteSummaryCacheKeys(summaryKeys) : 0;
   // SOP 实例与任务：按环境变量/字段剔除该会话
   const runs = listSopRuns().filter((r) => !(r.groupId === groupId && (r.chatId || MAIN_CHAT_ID) === c));
   saveSopRuns(runs);
@@ -2412,7 +2647,7 @@ function deleteGroupChatCascade(groupId, chatId) {
   saveOrgTasks(tasks);
   const all = listGroupChats().filter((x) => !(x.groupId === groupId && x.id === c));
   saveGroupChats(all);
-  return { channel, deleted: 1 };
+  return { channel, deleted: 1, summaryRemoved };
 }
 
 /** 追加一条 JSONL 消息（组织消息总线） */
@@ -2627,6 +2862,9 @@ function ensureEmployeeWorkspace(employee) {
 // 每个会话文件对应一个常驻 Pi RPC 子进程；浏览器通过 SSE 订阅事件流。
 // 参考 packages/coding-agent/docs/rpc.md 与 json.md。
 const PI_CLI = join(__dirname, "..", "..", "packages", "coding-agent", "dist", "cli.js");
+// Pi 包管理：复用 Pi CLI 的 install/remove/update/list，配置落在个人 settings.json。
+// 安装/启停后 refreshRuntimeAgentDir() 会把配置同步给员工 RPC 子进程使用的运行时目录。
+const piPackages = createPiPackageManager({ cliPath: existsSync(PI_CLI) ? PI_CLI : "pi", settingsPath: join(AGENT_DIR, "settings.json"), adminDir: __dirname });
 const chatSessions = new Map(); // file -> { child, clients:Set, state, running, buffer, idleTimer, model, systemPrompt }
 
 function cliPath() {
@@ -2955,6 +3193,25 @@ function getChatSession(file, envOverrides = {}) {
         invalidateSessionsCache(); // Pi 已把本轮 usage 落盘，统计缓存需重算
         chatBroadcast(ctx, "message_end", payload);
         try { dispatchTaskEvent(ctx, "message_end", payload); } catch {}
+        // 员工回复通知：只通知真正有正文的回复。纯工具轮（只有 thinking/toolCall、没有 text）不通知，
+        // 否则每调用一次工具就弹一条「员工回复了一条消息」的空通知，把有用的回复淹没。
+        // 走上全局提醒时机（when=always/background），自主任务会话按 auto 策略默认静音。
+        try {
+          const reply = String(text || "").replace(/\s+/g, " ").trim();
+          if (reply) {
+            const empId = sessionEmployeeId(ctx.file);
+            const empName = empId ? (listOrgEmployees().find((e) => String(e.id) === String(empId))?.name || empId) : "员工";
+            const running = [...runningTasks.values()].find((s) => s.ctx === ctx);
+            const taskId = running?.taskId || "";
+            const autoTask = !!taskId && isRoutineTaskForNotify(taskId, { taskId });
+            // 带上会话标识：群聊任务跳群聊会话，普通/员工会话跳对应 Pi 会话文件。
+            const groupMeta = ctx.groupStreamMeta;
+            const target = groupMeta?.groupId
+              ? { groupId: String(groupMeta.groupId), chatId: String(groupMeta.chatId || MAIN_CHAT_ID) }
+              : { file: String(ctx.file) };
+            nativeNotify("message", `Pi Admin · ${empName} 回复`, reply.slice(0, 120), `message:${ctx.file}:${meta.ts}`, false, { auto: autoTask, target, taskId });
+          }
+        } catch {}
         // WorkBuddy 桥接是非流式聚合：没有 text_delta，完整文本只在 message_end 到达。
         // 这里补发一次 delta，让群聊等场景能提前把文本显示出来（不再只看到"正在回应"）。
         if (text) { try { ctx.taskSSE?.("delta", { text, final: true }); } catch {} }
@@ -2991,13 +3248,48 @@ function orgBroadcast(event, data) {
   const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const res of orgClients) { try { res.write(payload); } catch {} }
 }
+/** 从组织事件反查可跳转的会话：群聊优先，其次任务运行态/任务记录里的会话文件 */
+function notifyTargetFromEvent(data = {}) {
+  if (data.groupId) return { groupId: String(data.groupId), chatId: String(data.chatId || MAIN_CHAT_ID) };
+  let file = String(data.sessionFile || data.file || "");
+  const taskId = String(data.taskId || "");
+  if (!file && taskId) {
+    try {
+      const rt = runningTasks.get(taskId);
+      const gm = rt?.ctx?.groupStreamMeta;
+      if (gm?.groupId) return { groupId: String(gm.groupId), chatId: String(gm.chatId || MAIN_CHAT_ID) };
+      file = String(rt?.sessionFile || rt?.ctx?.file || "");
+    } catch {}
+    if (!file) {
+      try { file = String(listOrgTasks().find((t) => String(t.id) === taskId)?.sessionFile || ""); } catch {}
+    }
+  }
+  return file ? { file } : null;
+}
 function orgEmit(type, data = {}) {
+  const notifyTypes = ["task_done", "task_failed", "handoff", "approval", "task_status"];
+  const autoTask = notifyTypes.includes(type) && isRoutineTaskForNotify(data.taskId, data);
+  if (autoTask) data.auto = true; // 同步给前端消息中心，浏览器通知也按自主任务策略过滤
+  // 补齐会话定位：原生通知点击、浏览器通知点击、消息中心都用它直达对应会话
+  const target = notifyTargetFromEvent(data);
+  if (target?.file && !data.sessionFile) data.sessionFile = target.file;
+  if (target?.groupId && !data.groupId) { data.groupId = target.groupId; data.chatId = target.chatId; }
   const evt = { type, at: now(), ...data };
   // 关键业务事件写进消息总线，便于回放
   if (["task_created", "task_assigned", "task_status", "task_done", "task_failed", "handoff", "trigger_fired", "approval"].includes(type)) {
     try { appendOrgMessage({ id: genId("msg"), channel: data.channel || "org-events", from: data.from || "system", to: "", type, body: data.note || data.title || "", ref: data.taskId || "", createdAt: evt.at }); } catch {}
   }
   orgBroadcast(type, evt);
+  // macOS 原生通知：只挑需要人介入/知情的事件，纯状态流不弹，避免刷屏
+  try {
+    const note = String(data.note || data.title || "").slice(0, 160);
+    const opts = { auto: !!autoTask, target, taskId: String(data.taskId || "") };
+    if (type === "task_done" && data.needReview) nativeNotify("confirm", "Pi Admin · 待确认", note || "有任务完成，等待你验收", `confirm:${data.taskId || ""}`, false, opts);
+    else if (type === "task_done") nativeNotify("done", "Pi Admin · 任务完成", note || "有任务执行完成", `done:${data.taskId || ""}:${note.slice(0, 40)}`, false, opts);
+    else if (type === "task_failed") nativeNotify("failed", "Pi Admin · 任务失败", note || "有任务执行失败", `failed:${data.taskId || ""}:${note.slice(0, 40)}`, false, opts);
+    else if (type === "approval" && data.approval?.status === "pending") nativeNotify("approval", "Pi Admin · 待审批", data.approval.title || note || "有工具执行需要你确认", `approval:${data.approval.id || data.taskId || ""}`, false, opts);
+    else if (type === "handoff") nativeNotify("info", "Pi Admin · 任务交接", note || "有任务已交接", `handoff:${data.taskId || ""}`, false, opts);
+  } catch {}
 }
 
 // 运行中的任务执行：taskId -> { ctx, pid, startedAt, buffers }
@@ -5123,6 +5415,30 @@ async function handleApi(req, res, url) {
     return send(res, 200, { ok: true, packages, note: "安装已启动，请轮询状态" });
   }
 
+  // ===== Pi 包管理：可视化安装 / 卸载 / 更新 / 启停 =====
+  // 包源校验、命令执行与审计都在 pi-packages.mjs；这里只做路由与运行时配置同步。
+  if (path === "/api/pi-packages" && method === "GET") {
+    return send(res, 200, await piPackages.list());
+  }
+  // 插件配置：字段与文件路径白名单在 pi-packages.mjs 内，前端只传 source
+  if (path === "/api/pi-packages/config" && method === "GET") {
+    const source = String(url.searchParams.get("source") || "");
+    return send(res, 200, piPackages.getConfig(source));
+  }
+  if (path === "/api/pi-packages" && method === "POST") {
+    const body = await readBody(req);
+    const action = String(body.action || "");
+    let result;
+    if (action === "install") result = await piPackages.install(body.source);
+    else if (action === "remove") result = await piPackages.remove(body.source);
+    else if (action === "update") result = await piPackages.update(body.source);
+    else if (action === "toggle") result = await piPackages.toggle(body.source, body.enabled !== false);
+    else if (action === "setConfig") result = piPackages.setConfig(body.source, body.values);
+    else throw Object.assign(new Error("不支持的包操作"), { status: 400 });
+    if (result.ok) { try { refreshRuntimeAgentDir(); } catch {} }
+    return send(res, 200, result);
+  }
+
   // ===== 数据库网关：数据源管理 / 审核 / 只读查询 / 审计 =====
   if (path === "/api/org/data-sources" && method === "GET")
     return send(res, 200, { sources: dbGateway.listSources(), auditFile: dbGateway.auditFile });
@@ -5624,8 +5940,10 @@ async function handleApi(req, res, url) {
     if (!safePath(file) || !file.endsWith(".jsonl") || !existsSync(file)) throw Object.assign(new Error("文件不可访问"), { status: 400 });
     try { closeChatSession(file, "delete"); } catch {}
     unlinkSync(file);
+    let summaryRemoved = 0;
+    try { summaryRemoved = deleteSummaryCacheByScope(`chat:${file}`); } catch (e) { console.error("[summaries] cleanup failed:", file, e.message); }
     invalidateSessionsCache();
-    return send(res, 200, { ok: true });
+    return send(res, 200, { ok: true, summaryRemoved });
   }
 
   // 会话自动清理：读取策略 + 预览将被清理的会话（只读，不修改文件）
@@ -5830,6 +6148,24 @@ async function handleApi(req, res, url) {
     return send(res, 200, result);
   }
 
+  // 账户余额查询：只读代理 DeepSeek 官方接口，Key 从已存配置读取且不出服务端
+  if (path === "/api/models/balance" && method === "GET") {
+    const provider = String(url.searchParams.get("provider") || "deepseek").trim().toLowerCase();
+    if (provider !== "deepseek")
+      return send(res, 400, { ok: false, error: "目前只支持查询 DeepSeek 余额" });
+    const ucfg = readJsonSafe(join(AGENT_DIR, "models.json"), {});
+    const authCfg = readJsonSafe(join(AGENT_DIR, "auth.json"), {});
+    const apiKey = String(ucfg.providers?.[provider]?.apiKey || authCfg[provider]?.key || authCfg[provider]?.access || "");
+    try {
+      const data = await fetchProviderBalance({
+        provider, apiKey, force: url.searchParams.get("refresh") === "1",
+      });
+      return send(res, 200, data);
+    } catch (e) {
+      return send(res, Number(e?.status) || 502, { ok: false, error: String(e?.message || "余额查询失败") });
+    }
+  }
+
   // 会话右上角模型下拉：仅返回用户已设置的模型
   if (path === "/api/models/configured" && method === "GET")
     return send(res, 200, collectConfiguredModels());
@@ -5859,6 +6195,82 @@ async function handleApi(req, res, url) {
       ok: true, summary: r.text, usage: r.usage,
       cost: info ? { cny: info.cny, mode: info.mode, label: info.label } : null,
     });
+  }
+
+  // macOS 原生系统通知：配置读写 + 测试（服务端直发，不依赖浏览器授权）
+  if (path === "/api/native-notify" && method === "GET")
+    return send(res, 200, { ok: true, platform: process.platform, appIcon: process.platform === "darwin" && existsSync(PI_NOTIFY_EXEC), foreground: nativeNotifyPageForeground, config: readNativeNotifyCfg() });
+  if (path === "/api/native-notify" && method === "POST") {
+    const body = await readBody(req);
+    const cfg = writeNativeNotifyCfg({
+      enabled: !!body.enabled,
+      sound: body.sound !== false,
+      when: body.when === "always" ? "always" : "background",
+      events: body.events && typeof body.events === "object" ? body.events : {},
+      eventWhen: body.eventWhen && typeof body.eventWhen === "object" ? body.eventWhen : {},
+      auto: body.auto && typeof body.auto === "object" ? body.auto : {},
+    });
+    return send(res, 200, { ok: true, config: cfg });
+  }
+  // 前端上报页面可见性：when=background 时，前台不弹系统通知
+  if (path === "/api/native-notify/focus" && method === "POST") {
+    const body = await readBody(req);
+    if (typeof body.background === "boolean") nativeNotifyPageForeground = !body.background;
+    return send(res, 200, { ok: true, foreground: nativeNotifyPageForeground });
+  }
+  // 系统通知被点击：助手回传目标会话。先暂存（app 可能还没打开），再广播给已打开的页面。
+  if (path === "/api/native-notify/click" && method === "POST") {
+    const body = await readBody(req);
+    const p = body && typeof body === "object" ? body : {};
+    const rawTarget = p.target && typeof p.target === "object" ? p.target : null;
+    const click = {
+      kind: String(p.kind || "info").slice(0, 40),
+      taskId: String(p.taskId || "").slice(0, 80),
+      at: now(),
+    };
+    if (rawTarget?.groupId) {
+      click.target = { groupId: String(rawTarget.groupId).slice(0, 120), chatId: String(rawTarget.chatId || MAIN_CHAT_ID).slice(0, 120) };
+    } else if (rawTarget?.file) {
+      click.target = { file: String(rawTarget.file).slice(0, 500) };
+    }
+    if (click.target) {
+      pendingNotifyClick = click;
+      orgBroadcast("notify_click", click);
+    }
+    return send(res, 200, { ok: true, target: click.target || null });
+  }
+  // 页面加载/重连时补取一次点击，避免通知点击发生在 app 启动之前而丢失。
+  if (path === "/api/native-notify/pending-click" && method === "GET") {
+    const click = pendingNotifyClick;
+    pendingNotifyClick = null;
+    return send(res, 200, { ok: true, click });
+  }
+  if (path === "/api/native-notify/test" && method === "POST") {
+    const body = await readBody(req);
+    const auto = !!body.auto;
+    const title = auto ? "Pi Admin 自主任务测试" : "Pi Admin 测试通知";
+    const text = auto ? "这是自主任务独立策略的测试通知" : "看到这条说明 macOS 系统通知已可用";
+    const ok = nativeNotify("done", title, text, "", true, { auto });
+    return send(res, 200, { ok, platform: process.platform });
+  }
+
+  // 精简结论缓存：服务端落盘，刷新后回填；不写进 Pi 会话文件，不进入模型上下文
+  if (path === "/api/chat/summaries" && method === "GET")
+    return send(res, 200, { ok: true, items: readSummaryCache() });
+
+  if (path === "/api/chat/summaries" && method === "POST") {
+    const body = await readBody(req);
+    const key = String(body.key || "").slice(0, 200);
+    const summary = String(body.summary || "").slice(0, 8000);
+    if (!key || !summary.trim()) throw Object.assign(new Error("缺少 key 或 summary"), { status: 400 });
+    writeSummaryCacheEntry(key, {
+      summary,
+      cost: Number(body.cost) || 0,
+      model: String(body.model || "").slice(0, 200),
+      scope: String(body.scope || "").slice(0, 200),
+      at: Date.now(),
+    });
+    return send(res, 200, { ok: true });
   }
 
   // 设置默认模型：写用户 settings.json 的 defaultProvider / defaultModel
@@ -6855,8 +7267,9 @@ async function handleApi(req, res, url) {
     if (body.mode === "clean") {
       const target = items.find((m) => m.id === body.memId);
       if (!target) throw Object.assign(new Error("记忆不存在"), { status: 404 });
-      // 优先用原话重洗：若之前整理结果有误（如条件句被当重复删掉），可从 rawContent 恢复正确语义
-      const raw = String(target.rawContent || target.content || "");
+      // 优先用原话重洗：若之前整理结果有误（如条件句被当重复删掉），可从 rawContent 恢复正确语义。
+      // 但人工编辑过的记忆以当前正文为准——旧 rawContent 已过时，再拿它重洗会把用户改好的文案冲掉。
+      const raw = String(target.updatedAt ? (target.content || "") : (target.rawContent || target.content || ""));
       const cleaned = cleanMemoryText(raw).slice(0, 4000);
       if (!cleaned) throw Object.assign(new Error("记忆内容不能为空"), { status: 400 });
       if (cleaned === target.content) return send(res, 200, { ok: true, changed: false, item: target, note: "无需整理" });
@@ -6888,6 +7301,25 @@ async function handleApi(req, res, url) {
       item.conflict = false; // 人工采纳即视为裁决冲突
       const backup = saveEmployeeMemory(id, items);
       return send(res, 200, { ok: true, item, backup, note: "已加入长期记忆" });
+    }
+    // 手动编辑已有记忆（生效中或待确认候选）：只改内容与类型，不重置确认状态。
+    if (body.mode === "edit") {
+      const item = items.find((m) => m.id === body.memId);
+      if (!item) throw Object.assign(new Error("记忆不存在"), { status: 404 });
+      const raw = String(body.content || "").trim();
+      const content = cleanMemoryText(raw).slice(0, 4000);
+      if (!content) throw Object.assign(new Error("记忆内容不能为空"), { status: 400 });
+      item.content = content;
+      // 人工改写后，旧 rawContent 已过时：同步为当前正文，避免「整理为规则」再拿旧原话覆盖回去
+      item.rawContent = content;
+      if (MEM_TYPES.includes(body.type)) {
+        item.type = body.type;
+        if (item.status === "active") item.expiresAt = memoryExpiry(item.type);
+      }
+      if (item.status === "active") item.conflict = false; // 人工改写即视为裁决冲突
+      item.updatedAt = now();
+      const backup = saveEmployeeMemory(id, items);
+      return send(res, 200, { ok: true, item, backup, note: "记忆已更新" });
     }
     if (body.mode === "replace" && Array.isArray(body.items)) {
       const backup = saveEmployeeMemory(id, body.items);

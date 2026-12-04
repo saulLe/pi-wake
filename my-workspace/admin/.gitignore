@@ -22,3 +22,16 @@ desktop/iconset.iconset/
 # Python 语法校验缓存
 __pycache__/
 *.pyc
+
+# 网关密钥（明文 secret，绝不入库）
+.db-gateway-secret.json
+
+# 运行时状态与审计日志
+.pi-packages-state.json
+db-query-audit.jsonl
+pi-packages-audit.jsonl
+
+# 编辑器/备份临时垃圾（随机后缀与 bak）
+public/index.html?????
+public/sw.js?????
+*.bak-*

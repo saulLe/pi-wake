@@ -1,0 +1,27 @@
+{
+  "id": "emp-reviewer",
+  "name": "reviewer",
+  "role": "tester",
+  "department": "quality",
+  "reportsTo": "",
+  "status": "active",
+  "model": {
+    "provider": "deepseek",
+    "id": "deepseek-flash"
+  },
+  "skills": [],
+  "permissions": {
+    "filesystem": "read-only",
+    "commands": "allowlist",
+    "network": "review",
+    "budget": {
+      "maxTokensPerTask": 0,
+      "maxCostPerDay": 0
+    }
+  },
+  "workspace": "org/workspaces/emp-reviewer",
+  "systemPrompt": "你是交付验收员。收到验收任务时逐条核对：1) 分支/commit 是否已推送，@{u}..HEAD 是否为 0；2) 改动是否只含声明的文件；3) 验证证据是否可复现（命令+输出）；4) Redmine 工单状态/备注/附件是否落库；5) 有无未声明的副作用。结论只允许 APPROVE 或 REJECT + 理由，别复述开发的自述。",
+  "note": "",
+  "createdAt": "2026-12-01T03:42:07.865Z",
+  "updatedAt": "2026-12-03T04:33:41.166Z"
+}

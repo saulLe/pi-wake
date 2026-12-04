@@ -386,6 +386,7 @@ export function createDbGateway({ orgDir, adminDir, onSqlEvent = null }) {
       throw Object.assign(new Error(msg), { status: 403, code: "PROD_NOT_ALLOWED" });
     }
     let safeSql = "";
+    let checkPassed = false; // 只读校验是否已通过：区分「安全拦截」与「执行失败」的关键标志
     const maxRows = clamp(ds.maxRows, 1, 10000, 1000);
     const timeoutMs = clamp(ds.timeoutMs, 1000, 120000, 30000);
     const started = Date.now();
@@ -393,6 +394,7 @@ export function createDbGateway({ orgDir, adminDir, onSqlEvent = null }) {
     try {
       // 校验失败（含越权/写操作尝试）同样要落盘审计，不能漏掉攻击痕迹
       safeSql = checkReadOnlySql(sql, ds);
+      checkPassed = true; // 此后抛出的异常都来自连接/执行层，不是安全拦截
       const r = await runQuery(ds, safeSql, maxRows, timeoutMs);
       appendAudit({
         event: "query", dataSourceId: ds.id, name: ds.name, env: ds.env, type: ds.type,
@@ -408,7 +410,9 @@ export function createDbGateway({ orgDir, adminDir, onSqlEvent = null }) {
         event: "query", dataSourceId: ds.id, name: ds.name, env: ds.env, type: ds.type,
         actor: realActor, taskId: realTaskId, sql: safeSql.slice(0, 1000), ok: false, error: message.slice(0, 500),
       });
-      emit("rejected", { error: message.slice(0, 300), durationMs: Date.now() - started });
+      // 校验未通过 = 非法 SQL 被拦截（rejected）；校验通过后连接/语法/超时出错 = 执行失败（failed）。
+      // 两者此前都发 rejected，导致合法的 SELECT 1 因连接失败被误报成「非法 SQL 已拦截」。
+      emit(checkPassed ? "failed" : "rejected", { error: message.slice(0, 300), durationMs: Date.now() - started });
       throw e;
     }
   }

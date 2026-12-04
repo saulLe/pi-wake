@@ -12,6 +12,13 @@ let editingDepartmentId = "";
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// Pi 扩展（如 ponytail）会把终端 ANSI 彩色字符串塞进 setStatus/setWidget；Web 端必须先剥掉，否则显示成方框乱码
+const ANSI_ESCAPE_RE = /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-_])/g;
+function stripAnsi(s) {
+  return String(s ?? "")
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+}
 
 // ---------- 富文本渲染（纯前端 Markdown 子集，零 token）----------
 // 先把原文整体转义，再在转义后的文本上做安全替换，杜绝 XSS。
@@ -191,6 +198,42 @@ async function loadSummaryGlobalModel() {
 function summaryEnabled(file) {
   try { return !!(JSON.parse(localStorage.getItem(SUMMARY_KEY) || "{}")[file]); } catch { return false; }
 }
+
+// 精简结论缓存：存服务端 org/summaries.json，刷新后回填，避免重复调用 LLM。
+// 不进 Pi 会话文件、不进入模型上下文；前端只保留一份只读镜像供渲染查表。
+let summaryCache = {};
+let summaryCacheLoaded = false;
+async function summaryCacheEnsure() {
+  if (summaryCacheLoaded) return summaryCache;
+  try {
+    const r = await api("/api/chat/summaries");
+    summaryCache = r?.items && typeof r.items === "object" ? r.items : {};
+  } catch { summaryCache = {}; }
+  summaryCacheLoaded = true;
+  return summaryCache;
+}
+function summaryCacheGet(id) {
+  if (!id) return null;
+  const hit = summaryCache[String(id)];
+  return hit && typeof hit.summary === "string" ? hit : null;
+}
+async function summaryCachePut(id, summary, costCny, model, scope) {
+  if (!id || !summary) return;
+  const entry = { summary: String(summary).slice(0, 8000), cost: Number(costCny) || 0, model: String(model || ""), scope: String(scope || ""), at: Date.now() };
+  summaryCache[String(id)] = entry; // 立即更新镜像，同会话内再次渲染即可命中
+  try { await api("/api/chat/summaries", { method: "POST", body: JSON.stringify({ key: id, ...entry }) }); } catch {}
+}
+/** 正文指纹：给尚无会话 ID 的实时消息一个稳定 key，刷新后历史渲染也能命中 */
+function summaryTextKey(scope, text) {
+  const s = String(text || "").trim();
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = (((h << 5) + h) ^ s.charCodeAt(i)) >>> 0;
+  return `${scope}:${s.length}:${h.toString(36)}`;
+}
+/** 会话消息的摘要 key：统一用「会话文件 + 正文指纹」，实时与历史渲染命中同一份 */
+function chatSummaryKey(text) {
+  return summaryTextKey(`chat:${chatFile || ""}`, text);
+}
 function chatToggleSummary() {
   const on = $("#chatSummaryToggle")?.checked;
   if (!chatFile) { toast("请先打开一条会话", "err"); if ($("#chatSummaryToggle")) $("#chatSummaryToggle").checked = false; return; }
@@ -206,21 +249,42 @@ function syncSummaryToggle() {
   if (el && chatFile) el.checked = summaryEnabled(chatFile);
 }
 
-/** 在指定消息气泡前插入精简总结卡片，并把原文折叠 */
-async function renderSummary(bubble, text) {
-  if (!bubble) return;
+/**
+ * 把一份已有精简结论注入消息气泡（生成完成与刷新回填共用）。
+ * textSel 区分会话(.chat-msg-text)与群聊(.gc-msg-text)；cached=true 时标签显示「已存」。
+ */
+function injectSummaryCard(bubble, entry, textSel, cached = false) {
+  if (!bubble) return null;
+  const body = bubble.querySelector(".chat-msg-body, .gc-msg-body");
+  if (!body) return null;
+  // 重新注入：移除已有卡片并恢复原文，避免重复堆叠
+  const old = body.querySelector(".rt-summary");
+  if (old) old.remove();
+  const orig = body.querySelector(textSel);
+  if (orig) orig.classList.remove("rt-orig-hidden");
   const card = document.createElement("div");
-  card.className = "rt-summary";
-  card.innerHTML = `<div class="rt-summary-head">${icon("sparkle")}<span>精简结论</span><span class="rt-summary-tag">生成中…</span></div><div class="rt-summary-body">正在生成精简结论…</div><button type="button" class="rt-orig-btn" onclick="rtToggleOrig(this)">展开原文 ▾</button>`;
+  card.className = "rt-summary" + (textSel === ".gc-msg-text" ? " gc-summary" : "");
+  const cost = entry.cost ? ` · ${fmtCost(entry.cost)}` : "";
+  card.innerHTML = `<div class="rt-summary-head">${icon("sparkle")}<span>精简结论</span><span class="rt-summary-tag">${cached ? "已存" : "AI 精简"}${cost}</span></div><div class="rt-summary-body">${richText(entry.summary || "（无结果）")}</div><button type="button" class="rt-orig-btn" onclick="rtToggleOrig(this)">展开原文 ▾</button>`;
+  body.insertBefore(card, orig);
+  if (orig) orig.classList.add("rt-orig-hidden");
+  return card;
+}
+
+/** 在指定消息气泡前插入精简总结卡片，并把原文折叠 */
+async function renderSummary(bubble, text, entryId = "") {
+  if (!bubble) return;
   const body = bubble.querySelector(".chat-msg-body");
   if (!body) return;
-  // 重新生成：移除已有摘要卡片并恢复原文，避免重复堆叠
+  // 生成中占位
   const old = body.querySelector(".rt-summary");
   if (old) old.remove();
   const orig = body.querySelector(".chat-msg-text");
   if (orig) orig.classList.remove("rt-orig-hidden");
+  const card = document.createElement("div");
+  card.className = "rt-summary";
+  card.innerHTML = `<div class="rt-summary-head">${icon("sparkle")}<span>精简结论</span><span class="rt-summary-tag">生成中…</span></div><div class="rt-summary-body">正在生成精简结论…</div><button type="button" class="rt-orig-btn" onclick="rtToggleOrig(this)">展开原文 ▾</button>`;
   body.insertBefore(card, orig);
-  // 原文默认隐藏，点「展开原文」才显示
   if (orig) orig.classList.add("rt-orig-hidden");
   try {
     // 指定模型优先；否则跟随当前聊天模型（无则不传，服务端回退默认）
@@ -229,9 +293,12 @@ async function renderSummary(bubble, text) {
       method: "POST",
       body: JSON.stringify({ text, provider: model.provider || "", modelId: model.modelId || "" }),
     });
+    const costCny = Number(r.cost?.cny) || 0;
+    const cost = costCny ? ` · ${fmtCost(costCny)}` : "";
     card.querySelector(".rt-summary-body").innerHTML = richText(r.summary || "（无结果）");
-    const cost = r.cost?.cny ? ` · ${fmtCost(r.cost.cny)}` : "";
     card.querySelector(".rt-summary-tag").textContent = `AI 精简${cost}`;
+    // 成功即落服务端缓存：刷新后按消息 ID 回填，不再重复调用 LLM
+    if (entryId) await summaryCachePut(entryId, r.summary || "", costCny, `${model.provider || ""}|${model.modelId || ""}`, `chat:${chatFile || ""}`);
   } catch (e) {
     card.querySelector(".rt-summary-body").textContent = `精简失败：${e.message}`;
     card.querySelector(".rt-summary-tag").textContent = "失败";
@@ -248,13 +315,16 @@ async function manualSummary(btn) {
   const role = btn.dataset.summaryRole || "chat";
   const text = String(wrap.dataset.rawText || "").trim();
   if (!text) { toast("这条消息没有可精简的正文", "warn"); return; }
+  const roleScope = role === "group" ? `group:${gcState.groupId || ""}` : `chat:${chatFile || ""}`;
+  const entryId = wrap.dataset.summaryId || summaryTextKey(roleScope, text);
+  if (entryId) wrap.dataset.summaryId = entryId;
   const origBtn = btn.innerHTML;
   btn.disabled = true;
   btn.classList.add("busy");
   btn.innerHTML = `${icon("refresh")}精简中`;
   try {
-    if (role === "group") await gcRenderSummary(wrap, text);
-    else await renderSummary(wrap, text);
+    if (role === "group") await gcRenderSummary(wrap, text, entryId);
+    else await renderSummary(wrap, text, entryId);
     btn.innerHTML = `${icon("sparkle")}重新精简`;
     btn.title = "重新生成精简结论（会额外消耗 token）";
   } catch (e) {
@@ -287,7 +357,7 @@ function syncGcSummaryToggle() {
 }
 
 /** 群聊回应摘要：在指定消息气泡的 body 顶部插入摘要卡片并折叠原文 */
-async function gcRenderSummary(wrap, text) {
+async function gcRenderSummary(wrap, text, entryId = "") {
   if (!wrap) return;
   const body = wrap.querySelector(".gc-msg-body");
   if (!body) return;
@@ -306,8 +376,10 @@ async function gcRenderSummary(wrap, text) {
     const model = summaryModelParams() || {};
     const r = await api("/api/chat/summarize", { method: "POST", body: JSON.stringify({ text, provider: model.provider || "", modelId: model.modelId || "" }) });
     card.querySelector(".rt-summary-body").innerHTML = richText(r.summary || "（无结果）");
-    const cost = r.cost?.cny ? ` · ${fmtCost(r.cost.cny)}` : "";
+    const costCny = Number(r.cost?.cny) || 0;
+    const cost = costCny ? ` · ${fmtCost(costCny)}` : "";
     card.querySelector(".rt-summary-tag").textContent = `AI 精简${cost}`;
+    if (entryId) await summaryCachePut(entryId, r.summary || "", costCny, `${model.provider || ""}|${model.modelId || ""}`, `group:${gcState.groupId || ""}`);
   } catch (e) {
     card.querySelector(".rt-summary-body").textContent = `精简失败：${e.message}`;
     card.querySelector(".rt-summary-tag").textContent = "失败";
@@ -1094,11 +1166,49 @@ function fmtSessionTime(ts) {
   return d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
+// ---------- 侧栏分组：可折叠 + 记住展开状态 ----------
+// 只保存 UI 偏好（哪组展开），不存任何业务正文。系统设置/快捷操作默认折叠，降低首屏噪音。
+const NAV_GROUP_KEY = "pi-admin-nav-groups";
+const NAV_GROUP_DEFAULT = { workbench: true, org: true, assets: true, system: false, quick: false };
+function readNavGroups() {
+  try { return { ...NAV_GROUP_DEFAULT, ...(JSON.parse(localStorage.getItem(NAV_GROUP_KEY) || "{}") || {}) }; }
+  catch { return { ...NAV_GROUP_DEFAULT }; }
+}
+let navGroupState = readNavGroups();
+function saveNavGroups() { try { localStorage.setItem(NAV_GROUP_KEY, JSON.stringify(navGroupState)); } catch {} }
+function setNavGroup(group, open, persist = true) {
+  const sec = $(`.nav-section[data-group="${group}"]`);
+  if (!sec) return;
+  sec.classList.toggle("collapsed", !open);
+  const head = sec.querySelector(".nav-section-head");
+  if (head) head.setAttribute("aria-expanded", open ? "true" : "false");
+  if (persist) { navGroupState[group] = open; saveNavGroups(); }
+}
+function initNavGroups() {
+  for (const [group, open] of Object.entries(navGroupState)) setNavGroup(group, !!open, false);
+}
+/** 从折叠分组里跳进某个 tab 时自动展开该组（hash 直达 / switchTab 也走这里） */
+function expandNavGroupOf(btn) {
+  const group = btn?.closest(".nav-section")?.dataset.group;
+  if (group && !navGroupState[group]) setNavGroup(group, true);
+}
+$$(".nav-section-head").forEach((head) => {
+  head.addEventListener("click", () => {
+    const group = head.closest(".nav-section")?.dataset.group;
+    if (!group) return;
+    setNavGroup(group, !navGroupState[group]);
+  });
+});
+initNavGroups();
+
 // ---------- 导航 ----------
-const TAB_TITLES = { overview: "概览", resources: "资源管理", skilllib: "技能库", soptpl: "SOP 模板", org: "组织概览", employees: "员工管理", groups: "团队 Group", tasks: "任务看板", collab: "协作中心", autonomous: "自主工作", knowledge: "知识库", datasources: "数据源管理", memoryCenter: "记忆中心", settings: "设置编辑", sessions: "会话中心", models: "模型与认证" };
+const TAB_TITLES = { overview: "概览", resources: "资源管理", skilllib: "技能库", soptpl: "SOP 模板", org: "组织概览", employees: "员工管理", groups: "团队 Group", tasks: "任务看板", collab: "协作中心", autonomous: "自主工作", knowledge: "知识库", datasources: "数据源管理", packages: "插件包管理", memoryCenter: "记忆中心", settings: "设置编辑", shortcuts: "快捷键", notifications: "通知设置", sessions: "会话中心", models: "模型与认证" };
 $$(".nav-item").forEach((btn) => {
   btn.addEventListener("click", () => {
     const tab = btn.dataset.tab;
+    // 管家/命令面板/专注模式/休眠等无 data-tab 的按钮交给各自 onclick，不切主视图
+    if (!tab) return;
+    expandNavGroupOf(btn);
     $$(".nav-item[data-tab]").forEach((b) => b.classList.toggle("active", b === btn));
     $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${tab}`));
     $("#pageTitle").textContent = TAB_TITLES[tab];
@@ -1114,9 +1224,12 @@ $$(".nav-item").forEach((btn) => {
     if (tab === "autonomous") loadTriggers();
     if (tab === "knowledge") loadKnowledge();
     if (tab === "datasources") loadDataSources();
+    if (tab === "packages") loadPiPackages();
     if (tab === "memoryCenter") loadMemoryCenter();
     if (tab === "sessions") loadSessions();
     if (tab === "models") loadModels();
+    if (tab === "shortcuts") renderShortcutList();
+    if (tab === "notifications") { renderNotifUI(); loadNativeCfg(); }
     if (tab === "settings") {
       if (!$("#settingsEditor").value) loadSettings();
       loadRetention();
@@ -1916,6 +2029,7 @@ let groupPreviews = {};               // channel -> { preview, lastTs, count, so
 let sessionSelectedEmp = "__all__";   // 左侧筛选：__all__ | __me__ | group:<id> | emp-xxx
 let sessionTaskTab = "chat";          // 会话类型：chat 对话任务 | auto 自动任务（触发器/群唤醒/SOP 派活）
 let sessionActiveOwner = "";          // 当前打开会话的归属（与筛选独立）：__me__ | group:<id> | emp-xxx
+let chatAgentId = "";                 // 当前助手消息对应的员工 id（普通会话为空），用于左侧实时工作状态
 // 群聊状态：host = modal（团队页弹层） | session（会话中心右栏）
 const gcState = { groupId: "", chatId: "main", sending: false, host: "modal", lastUserText: "" };
 const gcPendingReplies = new Map();   // taskId -> 正在回应的占位气泡 DOM，正式回应到达时替换
@@ -2000,15 +2114,16 @@ function groupReplyGroupId(s) {
   return g?.id || "";
 }
 
-function sessSessionsForEmp(emp) {
+/** 按指定「归属 + 会话类型」取会话；tab 计数与列表共用同一口径 */
+function sessSessionsForTab(emp, tab) {
   // 群聊回应 / SOP 阶段派活都是「执行记录」：回复与结论都写在群里，
   // 完整会话在群聊的「执行记录」面板查看，会话列表（员工/群/全部/我的）一律不再列。
   const isExecRecord = (s) => isGroupReplySession(s) || isSopTaskSession(s);
   // 自动任务单独一类：触发器定时任务
-  const sessions = sessionTaskTab === "auto"
+  const sessions = tab === "auto"
     ? sessionsCache.filter((s) => isAutoSession(s) && !isExecRecord(s))
     : sessionsCache.filter((s) => !isAutoSession(s) && !isExecRecord(s));
-  if (sessionTaskTab === "auto") {
+  if (tab === "auto") {
     if (emp === "__all__") return sessions;
     if (emp === "__me__") return sessions.filter((s) => !s.employeeId && !s.groupId);
     if (emp.startsWith("group:")) return [];
@@ -2025,12 +2140,15 @@ function sessSessionsForEmp(emp) {
   return owned.filter((s) => s.employeeId === emp);
 }
 
+function sessSessionsForEmp(emp) {
+  return sessSessionsForTab(emp, sessionTaskTab);
+}
+
 /** 会话类型 tab 的计数与选中态 */
 function renderSessionTaskTabs() {
-  // 与列表保持一致：群聊回应 / SOP 阶段会话都是执行记录，不计入会话分类
-  const isExecRecord = (s) => isGroupReplySession(s) || isSopTaskSession(s);
-  const chatN = sessionsCache.filter((s) => !isAutoSession(s) && !isExecRecord(s)).length + groupSessions().length;
-  const autoN = sessionsCache.filter((s) => isAutoSession(s) && !isExecRecord(s)).length;
+  // 与列表同口径：只统计当前归属（全部/我的/某员工/某群）下的会话，切换员工时同步变化
+  const chatN = sessSessionsForTab(sessionSelectedEmp, "chat").length;
+  const autoN = sessSessionsForTab(sessionSelectedEmp, "auto").length;
   const $chat = $("#tabCountChat"), $auto = $("#tabCountAuto");
   if ($chat) $chat.textContent = chatN;
   if ($auto) $auto.textContent = autoN;
@@ -2086,6 +2204,50 @@ function sessionOwnerKey(s) {
   return "__me__";
 }
 
+/** 员工静态状态：在职 / 归档 / 空闲；实时「工作中」另算，避免把人事状态覆盖掉 */
+function employeeStaticStatus(e) {
+  if (!e) return "空闲";
+  if (e.status === "archived") return "已归档";
+  if (e.status === "active") return "在职";
+  return "空闲";
+}
+
+/** 会话卡片/员工列表共用的归属名，供实时状态徽标使用 */
+function sessionOwnerLabel(s) {
+  const key = sessionOwnerKey(s);
+  if (key === "__me__") return "我";
+  if (key.startsWith("group:")) return groupsCache.find((g) => `group:${g.id}` === key)?.name || "群聊";
+  return employeesCache.find((e) => e.id === key)?.name || key;
+}
+
+/** 左侧员工列表：只改写状态文案，不整栏重绘，避免聊天时列表滚动位置跳动 */
+function chatUpdateOwnerStatus() {
+  const emps = Array.isArray(employeesCache) ? employeesCache : [];
+  $$("#sessionEmpList .sess-emp-item[data-owner-key]").forEach((el) => {
+    const e = emps.find((x) => x.id === el.dataset.ownerKey);
+    if (!e) return;
+    const working = !!chatStreaming && chatAgentId === e.id;
+    el.classList.toggle("working", working);
+    const small = el.querySelector(".sess-emp-meta small");
+    if (small) small.textContent = `${e.role || "员工"} · ${working ? "工作中" : employeeStaticStatus(e)}`;
+  });
+}
+
+/** 中间会话卡片：当前正在生成的那条显示「归属 · 工作中」 */
+function chatUpdateSessionOwnerStatus() {
+  const list = Array.isArray(sessionsCache) ? sessionsCache : [];
+  $$("#sessionConvList .sess-conv-item[data-file]").forEach((el) => {
+    const chip = el.querySelector(".sess-conv-owner");
+    if (!chip) return;
+    const s = list.find((x) => x.file === el.dataset.file);
+    if (!s) return;
+    const working = !!chatStreaming && chatFile === s.file;
+    const name = sessionOwnerLabel(s);
+    chip.classList.toggle("working", working);
+    chip.textContent = working ? `${name} · 工作中` : name;
+  });
+}
+
 function renderSessionEmpList(revealOwner = false) {
   const emps = Array.isArray(employeesCache) ? employeesCache : [];
   const item = (id, name, sub, count, cls, ops = "") => {
@@ -2106,7 +2268,7 @@ function renderSessionEmpList(revealOwner = false) {
   html += `<div class="sess-emp-divider"></div><div class="sess-emp-label">数字员工</div>`;
   if (!emps.length) html += `<div style="padding:8px 10px;font-size:11px;color:var(--text-3)">还没有员工，可在「员工管理」创建</div>`;
   for (const e of emps) {
-    const status = e.status === "archived" ? "已归档" : (e.status === "active" ? "在职" : "空闲");
+    const status = employeeStaticStatus(e);
     const ops = `<span class="sess-emp-ops">
       <button class="icon-btn" title="编辑员工" onclick='event.stopPropagation();openEmployeeModal(${JSON.stringify(e.id)})'>${icon("edit")}</button>
       <button class="icon-btn" title="员工工作台（记忆/技能/权限/任务/对话）" onclick='event.stopPropagation();openEmpDetail(${JSON.stringify(e.id)})'>${icon("sparkle")}</button>
@@ -2128,6 +2290,7 @@ function renderSessionEmpList(revealOwner = false) {
     }
   }
   $("#sessionEmpList").innerHTML = html;
+  chatUpdateOwnerStatus();
   if (revealOwner && sessionActiveOwner) {
     const ownerEl = $$("#sessionEmpList .sess-emp-item").find((el) => el.dataset.ownerKey === sessionActiveOwner);
     ownerEl?.scrollIntoView({ block: "nearest" });
@@ -2148,14 +2311,60 @@ function renderSessionUsage() {
     : "暂无今日用量数据";
 }
 
+/** DeepSeek 账户余额（服务端代理查询，前端只见金额，不见 Key） */
+let SESS_BALANCE = null;
+let SESS_BALANCE_LOADING = false;
+
+function sessBalanceText(b) {
+  if (!b) return { text: "查询中…", cls: "loading", title: "正在查询 DeepSeek 账户余额" };
+  if (!b.ok) return { text: "查询失败", cls: "err", title: b.error || "余额查询失败" };
+  const symbol = b.currency === "CNY" ? "¥" : "";
+  return {
+    text: `${symbol}${b.total}`,
+    cls: b.available === false ? "low" : "cny",
+    title: `${b.currency} · 赠金 ${symbol}${b.granted} · 充值 ${symbol}${b.toppedUp} · ${new Date(b.at).toLocaleTimeString("zh-CN", { hour12: false })} 查询${b.cached ? "（缓存）" : ""}`,
+  };
+}
+
+function sessionUsageBalanceHtml() {
+  const b = sessBalanceText(SESS_BALANCE);
+  return `<div class="sess-usage-pop-row sess-usage-balance-row">
+    <span>DeepSeek 余额 <button class="sess-usage-refresh" title="刷新余额" onclick="event.stopPropagation();loadProviderBalance(true)">${icon("refresh")}</button></span>
+    <b id="sessBalanceValue" class="${b.cls}" title="${esc(b.title)}">${esc(b.text)}</b>
+  </div>`;
+}
+
+async function loadProviderBalance(force = false) {
+  if (SESS_BALANCE_LOADING && !force) return;
+  SESS_BALANCE_LOADING = true;
+  $("#sessBalanceValue") && Object.assign($("#sessBalanceValue"), { textContent: "查询中…", className: "loading" });
+  $(".sess-usage-refresh")?.classList.add("spinning");
+  try {
+    const d = await api(`/api/models/balance?provider=deepseek${force ? "&refresh=1" : ""}`);
+    SESS_BALANCE = d;
+    const b = sessBalanceText(d);
+    const el = $("#sessBalanceValue");
+    if (el) { el.textContent = b.text; el.className = b.cls; el.title = b.title; }
+  } catch (e) {
+    SESS_BALANCE = { ok: false, error: e.message };
+    const b = sessBalanceText(SESS_BALANCE);
+    const el = $("#sessBalanceValue");
+    if (el) { el.textContent = b.text; el.className = b.cls; el.title = b.title; }
+  } finally {
+    SESS_BALANCE_LOADING = false;
+    $(".sess-usage-refresh")?.classList.remove("spinning");
+  }
+}
+
 function sessionUsageDetailHtml() {
   const stats = overviewData?.stats || {};
   const fx = activeFx(overviewData?.fx);
   const hasOverseas = (stats.priceModes || []).some((m) => m === "provider" || m === "catalog");
-  if (!stats.todayTokens) return `<div class="sess-usage-pop-empty">暂无今日用量数据</div>`;
-  return `
+  const rows = stats.todayTokens ? `
     <div class="sess-usage-pop-row"><span>今日 tokens</span><b title="${esc(fmtTokensFull(stats.todayTokens))}">${esc(fmtTokens(stats.todayTokens))} tok</b></div>
-    <div class="sess-usage-pop-row"><span>今日费用</span><b class="cny">${esc(fmtCost(stats.todayCostCny))}</b></div>
+    <div class="sess-usage-pop-row"><span>今日费用</span><b class="cny">${esc(fmtCost(stats.todayCostCny))}</b></div>`
+    : `<div class="sess-usage-pop-empty">暂无今日用量数据</div>`;
+  return `${rows}${sessionUsageBalanceHtml()}
     <div class="sess-usage-pop-foot">${hasOverseas ? `海外账单汇率 ${fx.usdCny}` : "国内模型原生人民币，无汇率折算"}</div>`;
 }
 
@@ -2173,6 +2382,7 @@ function toggleSessionUsage(evt) {
   pop.className = "sess-usage-popover";
   pop.innerHTML = `<div class="sess-usage-pop-head">${icon("activity")}今日真实用量</div>${sessionUsageDetailHtml()}`;
   document.body.appendChild(pop);
+  loadProviderBalance();
   const r = btn.getBoundingClientRect();
   const w = pop.offsetWidth;
   let left = r.right - w;
@@ -2199,8 +2409,8 @@ function renderSessions() {
       box.innerHTML = emptyState("clock", "还没有自动任务", "触发器定时任务、群聊 @ 唤醒、SOP 派活的会话会出现在这里；可在「自主工作」或任务看板发起。", "");
       return;
     }
-    box.innerHTML = emptyState("clock", hasAny ? "没有匹配的会话" : "还没有会话记录",
-      hasAny ? `没有找到与「${esc(q)}」匹配的会话。` : "还没有会话。点右上角「新开会话」创建一条，或在 Pi 里开始对话后会话会自动保存在 <code>~/.pi/agent/sessions/</code>。",
+    box.innerHTML = emptyState("clock", q ? "没有匹配的会话" : (hasAny ? "当前归属下暂无会话" : "还没有会话记录"),
+      q ? `没有找到与「${esc(q)}」匹配的会话。` : (hasAny ? "可以切换左侧归属，或点右上角「新开会话」创建一条。" : "还没有会话。点右上角「新开会话」创建一条，或在 Pi 里开始对话后会话会自动保存在 <code>~/.pi/agent/sessions/</code>。"),
       hasAny ? "" : `<button class="btn primary" onclick="quickCreateSession()">${icon("plus")}新开会话</button>`);
     return;
   }
@@ -2251,12 +2461,14 @@ function renderSessions() {
         <button class="sess-conv-more" title="更多操作" aria-label="更多操作" onclick='event.stopPropagation();toggleSessionMenu(event,this,${JSON.stringify(s.file)},${JSON.stringify(s.id)},${JSON.stringify(s.name)})'>${icon("more")}</button>
       </div>
       <div class="sess-conv-meta">
+        <span class="sess-conv-owner">${esc(sessionOwnerLabel(s))}</span>
         <span class="sess-conv-preview">${preview ? esc(preview) : (s.messages ? "无文本预览" : "还没有消息，点击开始对话")}</span>
         <span class="sess-conv-time">${fmtSessionTime(s.lastTs)}</span>
       </div>
       ${usageLine}
     </div>`;
   }).join("");
+  chatUpdateSessionOwnerStatus();
 }
 
 // 会话卡片「...」菜单：操作收进浮层，卡片更紧凑，也避免误点删除
@@ -2313,6 +2525,7 @@ function selectSessionEmp(id) {
   $("#sessionChatEmpty").classList.remove("hidden");
   chatSetRunning(false);
   renderSessionEmpList();
+  renderSessionTaskTabs();
   renderSessions();
   // 切换归属后默认打开第一条会话，省去再点一次中栏
   const first = filteredSessionsForEmp(id)[0];
@@ -2404,6 +2617,8 @@ function refreshMemoryBadge() {
   badge.classList.toggle("hidden", n === 0);
   const btn = badge.closest(".nav-item");
   if (btn) btn.classList.toggle("has-pending", n > 0);
+  // 有待确认记忆时自动展开所在分组，避免折叠状态下角标被藏起来
+  if (n > 0 && navGroupState.assets === false) setNavGroup("assets", true);
 }
 /** 启动时补拉一次：SSE 只推连接之后产生的事件，刷新前已有的候选靠这里发现 */
 async function bootstrapMemoryPending() {
@@ -2504,6 +2719,9 @@ function chatShowThinking() {
   textEl.classList.add("chat-thinking");
   textEl.innerHTML = `<span class="ct-dots"><i></i><i></i><i></i></span><span class="ct-label">正在思考…</span>`;
   chatThinkingEl = el;
+  // 思考气泡属于员工侧：chatSetRunning(true) 在占位创建前调用时挂不到目标，
+  // 这里补挂「统计中…」，让统计态出现在员工名那一行（幂等，内部先删后加）。
+  chatAttachUsageChip({ short: "统计中…", long: "本轮结束后显示真实 token 与金额" });
   chatScroll();
 }
 /** 移除占位气泡（首个正文到达 / 结束 / 报错 / 切换会话） */
@@ -2518,7 +2736,50 @@ function chatThinkingStep(name) {
   if (label) label.textContent = name ? `正在执行 ${name}…` : "正在思考…";
 }
 
+/**
+ * 纯工具轮次：首个 tool 事件时把「正在思考」占位转正为助手气泡，
+ * 保证工具步骤条上方始终有员工名 + 实时状态。若占位已被移除则新建一条。
+ * 后续正文 delta 继续写入这只气泡，不会重复建壳。
+ */
+/** 工具阶段正文壳为空时显示轻量占位；不动 textContent，避免影响 run_start 的空白气泡判断 */
+function chatToolPlaceholder(bubble, on = true) {
+  const el = bubble && bubble.querySelector ? bubble.querySelector(".chat-msg-text") : null;
+  if (el) el.classList.toggle("chat-tool-placeholder", !!on);
+}
+function chatEnsureToolBubble() {
+  if (chatStreamEl?.isConnected) {
+    const cur = chatStreamEl.querySelector(".chat-msg-text");
+    if (cur && !cur.textContent.trim()) chatToolPlaceholder(chatStreamEl, true);
+    return;
+  }
+  if (chatThinkingEl?.isConnected) {
+    // 占位转正：保留员工名头与「工作中」状态，清掉思考动画文案
+    chatStreamEl = chatThinkingEl;
+    chatThinkingEl = null;
+    const textEl = chatStreamEl.querySelector(".chat-msg-text");
+    if (textEl) { textEl.classList.remove("chat-thinking"); textEl.innerHTML = ""; }
+  } else {
+    chatStreamEl = chatBubble("assistant", "");
+  }
+  if (!chatStreamEl) return;
+  chatToolPlaceholder(chatStreamEl, true);
+  // 已累积的工具步骤条归入气泡内员工名下方
+  if (chatRunTools?.isConnected) chatMountProcessInBubble(chatStreamEl, chatRunTools);
+  chatAttachUsageChip({ short: "统计中…", long: "本轮结束后显示真实 token 与金额" });
+  chatScroll();
+}
+
+/** Pi 会在图片消息正文里插入坐标换算说明（形如 [Image: original 2312x1366, displayed at ...]），那是给模型看的，界面不展示 */
+function stripImageMetaText(text) {
+  return String(text ?? "")
+    .replace(/[ \t]*\[Image:[^\]\n]*\][ \t]*/g, " ")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 function chatBubble(role, text, meta = "", rich = false, images = [], entryId = "") {
+  text = stripImageMetaText(text);
   // 富文本气泡若正文全是空白（Pi 常把换行/空格当作一条 assistant 消息），
   // 不要建空壳——否则聊天区会出现一条带边框的空白气泡，看起来像没渲染完。
   // 流式占位气泡 rich=false，不受影响。
@@ -2531,6 +2792,8 @@ function chatBubble(role, text, meta = "", rich = false, images = [], entryId = 
   wrap.className = `chat-msg ${role}${isTaskCard ? " task-card-msg" : ""}`;
   const label = isTaskCard ? "任务指令" : role === "user" ? "你" : (role === "tool" ? "工具" : chatAgentName);
   const avatar = isTaskCard ? "务" : role === "user" ? "我" : (role === "tool" ? "⚙" : (chatAgentName || "P").slice(0, 1).toUpperCase());
+  const stateTag = (role === "assistant" || role === "tool")
+    ? `<span class="chat-live-state">${esc(chatLiveStatusText())}</span>` : "";
   // 历史用户消息可从此处分叉出独立会话（任务指令不分叉）
   const forkBtn = (role === "user" && !isTaskCard && entryId)
     ? `<button class="chat-fork-btn" data-fork-entry="${esc(entryId)}" title="从这条消息分叉出新会话" aria-label="从此消息分叉"><svg class="icon"><use href="#i-git-branch"/></svg>分叉</button>` : "";
@@ -2539,9 +2802,21 @@ function chatBubble(role, text, meta = "", rich = false, images = [], entryId = 
   const summaryBtn = (role === "assistant" && String(text || "").trim())
     ? `<button class="msg-ext-btn msg-summary-btn" data-summary-role="chat" onclick="manualSummary(this)" title="对这条消息单独生成精简结论（会额外消耗 token）">${icon("sparkle")}精简</button>` : "";
   wrap.innerHTML = `<div class="chat-avatar ${role}">${esc(avatar)}</div>
-    <div class="chat-msg-body"><div class="chat-msg-head"><b>${esc(label)}</b>${meta ? `<span class="chat-msg-meta">${esc(meta)}</span>` : ""}${extBtns}${summaryBtn}${forkBtn}</div>
+    <div class="chat-msg-body"><div class="chat-msg-head"><b>${esc(label)}</b>${stateTag}${meta ? `<span class="chat-msg-meta">${esc(meta)}</span>` : ""}${extBtns}${summaryBtn}${forkBtn}</div>
     <div class="chat-msg-text"></div></div>`;
-  if (summaryBtn) wrap.dataset.rawText = String(text || "").slice(0, 20000); // 缓存原文供手动精简取用
+  // 摘要 key 用正文指纹：实时与刷新后的历史渲染命中同一份，不依赖会话条目 ID
+  const sid = summaryBtn ? chatSummaryKey(text) : "";
+  if (sid) {
+    wrap.dataset.summaryId = sid;
+    wrap.dataset.rawText = String(text || "").slice(0, 20000);
+    // 刷新后回填：命中缓存直接注入摘要卡片，不再调用 LLM
+    const cached = summaryCacheGet(sid);
+    if (cached) injectSummaryCard(wrap, cached, ".chat-msg-text", true);
+    else if (!summaryCacheLoaded) summaryCacheEnsure().then(() => {
+      const hit = summaryCacheGet(sid);
+      if (hit && wrap.isConnected && !wrap.querySelector(".rt-summary")) injectSummaryCard(wrap, hit, ".chat-msg-text", true);
+    });
+  }
   const el = wrap.querySelector(".chat-msg-text");
   if (rich) { el.classList.add("rt-rendered"); el.innerHTML = richMessage(text); } else el.textContent = text;
   if (images?.length) {
@@ -2550,8 +2825,9 @@ function chatBubble(role, text, meta = "", rich = false, images = [], entryId = 
     for (const src of images) {
       const a = document.createElement("a");
       a.href = src;
-      a.target = "_blank";
-      a.rel = "noopener";
+      a.className = "chat-image-thumb";
+      a.title = "点击查看大图";
+      a.setAttribute("data-image-preview", "1");
       const img = document.createElement("img");
       img.src = src;
       img.alt = "图片附件";
@@ -2570,6 +2846,32 @@ function chatBubble(role, text, meta = "", rich = false, images = [], entryId = 
   chatScroll();
   return wrap;
 }
+
+/** 聊天图片点击查看大图：独立浮层，Esc / 点遮罩 / 关闭按钮都能退出 */
+function chatImageLightbox(src, alt = "图片附件") {
+  const prev = document.getElementById("chatImageLightbox");
+  if (prev?._close) prev._close(); else prev?.remove();
+  const ov = document.createElement("div");
+  ov.id = "chatImageLightbox";
+  ov.className = "chat-image-lightbox";
+  ov.innerHTML = `<div class="chat-image-lightbox-backdrop"></div>
+    <button type="button" class="chat-image-lightbox-close" title="关闭（Esc）" aria-label="关闭">×</button>
+    <img class="chat-image-lightbox-img" alt="${esc(alt)}">`;
+  ov.querySelector("img").src = src;
+  const close = () => { ov.remove(); document.removeEventListener("keydown", onKey); };
+  ov._close = close;
+  const onKey = (e) => { if (e.key === "Escape") close(); };
+  ov.querySelector(".chat-image-lightbox-backdrop").addEventListener("click", close);
+  ov.querySelector(".chat-image-lightbox-close").addEventListener("click", close);
+  document.addEventListener("keydown", onKey);
+  document.body.appendChild(ov);
+}
+document.addEventListener("click", (e) => {
+  const a = e.target?.closest?.("a[data-image-preview]");
+  if (!a) return;
+  e.preventDefault();
+  chatImageLightbox(a.href, a.querySelector("img")?.alt || "图片附件");
+});
 
 /** 空会话引导：有内容可看、可点，不再是一片空白 */
 function renderChatIntro() {
@@ -2605,6 +2907,19 @@ function useChatSuggestion(text) {
  * 不再把 [thinking]/[toolCall] 当正文一条条输出。
  * anchor 传入时挂到该条 assistant 气泡下方，否则独立成行。
  */
+/**
+ * 把工具步骤条挂进助手气泡内部、员工名头部下方。
+ * 步骤条是这条回复的过程细节，不再作为独立节点夹在正文与输入框之间。
+ */
+function chatMountProcessInBubble(bubble, stepEl) {
+  if (!bubble?.isConnected || !stepEl) return false;
+  const body = bubble.querySelector(".chat-msg-body") || bubble;
+  const head = body.querySelector(".chat-msg-head");
+  if (head) head.insertAdjacentElement("afterend", stepEl);
+  else body.prepend(stepEl);
+  return true;
+}
+
 function chatProcessFold(blocks, anchor = null) {
   if (!blocks?.length) return;
   const details = document.createElement("details");
@@ -2641,9 +2956,10 @@ function chatProcessFold(blocks, anchor = null) {
   }
 
   details.title = "展开查看思考过程与工具步骤";
-  details.innerHTML = `<summary><svg class="icon ${summaryIcon === "chevron" ? "cp-chevron" : ""}" style="width:13px;height:13px"><use href="#i-${summaryIcon}"/></svg>${esc(summary)}</summary><div class="chat-process-body">${body}</div>`;
-  if (anchor && anchor.parentElement) {
-    anchor.insertAdjacentElement("afterend", details);
+  // 步骤条已归入气泡内、员工名头部下方，不再重复渲染人名/状态/消耗
+  details.innerHTML = `<summary><svg class="icon ${summaryIcon === "chevron" ? "cp-chevron" : ""}" style="width:13px;height:13px"><use href="#i-${summaryIcon}"/></svg><span class="cp-summary">${esc(summary)}</span></summary><div class="chat-process-body">${body}</div>`;
+  if (anchor && anchor.parentElement && chatMountProcessInBubble(anchor, details)) {
+    // 已归入助手气泡：员工名头部下方、正文上方
   } else {
     $("#chatMessages").appendChild(details);
   }
@@ -2668,7 +2984,16 @@ function chatRenderRunTools() {
     chatRunTools = document.createElement("details");
     chatRunTools.className = "chat-process live";
     chatRunTools.innerHTML = `<summary><svg class="icon" style="width:13px;height:13px"><use href="#i-eye"/></svg><span class="cp-summary"></span></summary><div class="chat-process-body"></div>`;
-    $("#chatMessages").appendChild(chatRunTools);
+    // 若正文气泡已在（正文先于工具到达），步骤条归入气泡内；否则先追加，
+    // 等 chatEnsureToolBubble() 建好员工气泡再移过去。
+    if (!chatMountProcessInBubble(chatStreamEl, chatRunTools)) {
+      $("#chatMessages").appendChild(chatRunTools);
+    }
+  }
+  // run_start 可能保留了上一轮的空白过程气泡：工具一出现就给它补正文占位
+  if (chatStreamEl) {
+    const textEl = chatStreamEl.querySelector(".chat-msg-text");
+    if (textEl && !textEl.textContent.trim()) chatToolPlaceholder(chatStreamEl, true);
   }
   chatRunTools.querySelector(".cp-summary").textContent = summary;
   chatRunTools.querySelector(".chat-process-body").innerHTML = body;
@@ -2691,10 +3016,25 @@ function chatToolDetail(args) {
   try { return JSON.stringify(args).replace(/\s+/g, " ").slice(0, 120); } catch { return ""; }
 }
 
+/** 消息区显示的实时状态：正在生成叫「工作中」，其余统一「就绪」；休眠单独标注 */
+function chatLiveStatusText() {
+  if (typeof hibernating !== "undefined" && hibernating) return "休眠中";
+  return chatStreaming ? "工作中" : "就绪";
+}
+
+/** 状态变化只改已有标签文案，不重绘消息流；同时同步左侧两栏的归属状态 */
+function chatRefreshLiveStatus() {
+  const text = chatLiveStatusText();
+  $$("#chatMessages .chat-live-state").forEach((el) => { el.textContent = text; });
+  chatUpdateOwnerStatus();
+  chatUpdateSessionOwnerStatus();
+}
+
 function chatSetStatus(kind, text) {
   const el = $("#chatStatus");
   el.className = `chat-status ${kind || ""}`;
   el.textContent = text || "";
+  chatRefreshLiveStatus();
 }
 
 function chatSetRunning(running) {
@@ -2703,6 +3043,7 @@ function chatSetRunning(running) {
   $("#chatStopBtn").style.display = running ? "" : "none";
   $("#chatInput").disabled = false; // 允许排队（steer），不锁输入
   chatSetStatus(running ? "busy" : "", running ? "生成中…" : "就绪");
+  if (running) chatAttachUsageChip({ short: "统计中…", long: "本轮结束后显示真实 token 与金额" });
 }
 
 /** 插队反馈：生成中再次发送会以 steer 排队，明确告诉用户消息不会丢、会在本轮结束后处理 */
@@ -2957,7 +3298,15 @@ function chatUpdateStateBadge(d) {
   if (d.isCompacting) parts.push(`<span class="csb-item compacting">压缩中…</span>`);
   if (Number(d.pendingMessageCount) > 0) parts.push(`<span class="csb-item">排队 ${d.pendingMessageCount}</span>`);
   if (Number(d.messageCount) > 0) parts.push(`<span class="csb-item dim">${d.messageCount} 条</span>`);
-  for (const [id, text] of chatExtStatus) { if (text) parts.push(`<span class="csb-item ext" title="${esc(id)}">${esc(text.slice(0, 40))}</span>`); }
+  // 扩展状态（如 ponytail 的「🐴 ponytai: ⚡ FULL」）不再占头部空间：
+  // 它由扩展随时推送，时有时无且很长，改为挂到「就绪」状态的 title 上，鼠标悬停仍可看。
+  const extTips = [];
+  for (const [, text] of chatExtStatus) {
+    const clean = stripAnsi(text).slice(0, 120);
+    if (clean) extTips.push(clean);
+  }
+  const statusEl = $("#chatStatus");
+  if (statusEl) statusEl.title = extTips.length ? `扩展状态：${extTips.join(" · ")}` : "";
   if (parts.length) { badge.innerHTML = parts.join(""); badge.classList.remove("hidden"); }
   else badge.classList.add("hidden");
 }
@@ -2974,12 +3323,15 @@ function chatRenderWidgets() {
   else { box.innerHTML = ""; box.classList.add("hidden"); }
 }
 function chatSetWidget(id, lines) {
-  if (!Array.isArray(lines) || !lines.length) chatWidgets.delete(id);
-  else chatWidgets.set(id, lines);
+  const cleanId = stripAnsi(id);
+  if (!Array.isArray(lines) || !lines.length) chatWidgets.delete(cleanId);
+  else chatWidgets.set(cleanId, lines.map(stripAnsi));
   chatRenderWidgets();
 }
 function chatSetExtStatus(id, text) {
-  if (text) chatExtStatus.set(id, text); else chatExtStatus.delete(id);
+  const cleanId = stripAnsi(id);
+  const clean = stripAnsi(text);
+  if (clean) chatExtStatus.set(cleanId, clean); else chatExtStatus.delete(cleanId);
   chatUpdateStateBadge({}); // 用缓存的 state 刷新
 }
 function chatClearExtUI() {
@@ -2988,6 +3340,8 @@ function chatClearExtUI() {
   chatLastState = {};
   chatRenderWidgets();
   $("#chatStateBadge")?.classList.add("hidden");
+  const statusEl = $("#chatStatus");
+  if (statusEl) statusEl.title = "";
 }
 
 // ---------- 技能包 UI 扩展点：为会话消息贡献按钮（声明式配置） ----------
@@ -3203,6 +3557,37 @@ function chatUpdateUsageBadge() {
   badge.classList.remove("hidden");
 }
 
+/**
+ * 消息区本轮消耗 chip：token 与金额都来自 message_end 的真实 usage，不显示虚构积分。
+ * 只挂在员工消息头（正文气泡 / 思考占位），不挂用户消息头，也不挂工具步骤条——
+ * 步骤条已归入气泡内部，员工名那一行已有同一份统计，重复显示反而碍眼。
+ * Pi 的 usage 是整轮模型消耗，没有可拆分的「工具调用 token」，不做估算。
+ * extraTarget 只在 message_end 传入已定型的正文气泡，不用于用户消息。
+ */
+function chatAttachUsageChip(info, extraTarget = null) {
+  if (!info) return;
+  const html = `<span class="chat-usage-chip" title="${esc(info.long)}">本轮消耗 ${esc(info.short)}</span>`;
+  const targets = new Set();
+  // 正文气泡（员工回复）
+  if (chatStreamEl?.isConnected) {
+    const head = chatStreamEl.querySelector(".chat-msg-head");
+    if (head) targets.add(head);
+  }
+  // 思考/执行占位气泡（员工侧）：思考阶段也能看到「统计中…」，但挂的是员工名那一行
+  if (chatThinkingEl?.isConnected) {
+    const head = chatThinkingEl.querySelector(".chat-msg-head");
+    if (head) targets.add(head);
+  }
+  if (extraTarget?.isConnected && extraTarget !== chatStreamEl) {
+    const head = extraTarget.querySelector(".chat-msg-head");
+    if (head) targets.add(head);
+  }
+  for (const target of targets) {
+    target.querySelectorAll(":scope > .chat-usage-chip").forEach((el) => el.remove());
+    target.insertAdjacentHTML("beforeend", html);
+  }
+}
+
 /** Pi 的锁文件删除被运行环境拦截时的可操作提示（沙箱/安全软件场景） */
 function chatShowLockError() {
   chatSetRunning(false);
@@ -3268,8 +3653,10 @@ async function viewSession(file, name) {
   chatHistoryCount = 0;
   // 员工会话显示员工名，普通会话显示 Pi
   chatAgentName = "Pi";
+  chatAgentId = "";
   const empMatch = file.match(/org-workspaces-(emp-[a-z0-9]+)/);
   if (empMatch) {
+    chatAgentId = empMatch[1];
     try {
       const list = await api("/api/org/employees");
       const emp = (Array.isArray(list) ? list : list.employees || []).find((e) => e.id === empMatch[1]);
@@ -3311,9 +3698,10 @@ async function viewSession(file, name) {
       // 注：Pi 的任务会话里，工具结果常作为独立 toolResult 消息出现（role=toolResult、text 是输出），
       // 若按正文处理就会每条都 flush，导致截屏里那样一串「查看 1 个步骤」。
       let pendingBlocks = [];
-      const flushProcess = () => {
+      // anchor 传入时把步骤条挂到对应助手气泡下方，避免夹在用户消息与正文之间
+      const flushProcess = (anchor = null) => {
         if (!pendingBlocks.length) return;
-        chatProcessFold(pendingBlocks);
+        chatProcessFold(pendingBlocks, anchor);
         pendingBlocks = [];
       };
       for (const e of visible) {
@@ -3336,17 +3724,17 @@ async function viewSession(file, name) {
         if (e.blocks?.length) pendingBlocks.push(...e.blocks);
         // 模型响应失败：即使没有正文也要显示错误气泡（持久保留，刷新后仍在）
         if (e.error) {
-          flushProcess();
           // 无正文时 rich=false 建壳（rich=true 会被空白拦截），再手动按富文本渲染错误块
-          const bubble = chatBubble("assistant", e.text || "", meta, !!e.text);
+          const bubble = chatBubble("assistant", e.text || "", meta, !!e.text, [], e.id || "");
+          flushProcess(bubble); // 步骤条挂到这条助手气泡下方
           if (bubble) {
             const textEl = bubble.querySelector(".chat-msg-text");
             textEl.classList.add("rt-rendered");
             textEl.innerHTML += `<div class="rt-error"><svg class="icon"><use href="#i-circle-alert"/></svg><div class="rt-error-text"><b>模型响应失败</b><span>${esc(e.error)}</span></div></div>`;
           }
         } else if (e.text) {
-          flushProcess();
-          chatBubble("assistant", e.text, meta, true);
+          const bubble = chatBubble("assistant", e.text, meta, true, [], e.id || "");
+          flushProcess(bubble); // 步骤条挂到这条助手气泡下方
         }
       }
       flushProcess();
@@ -3386,15 +3774,22 @@ async function viewSession(file, name) {
     chatES.addEventListener("user_echo", (ev) => {
       const d = JSON.parse(ev.data);
       $$("#chatMessages .chat-welcome, #chatMessages .chat-intro").forEach((el) => el.remove());
-      chatBubble("user", d.text, "", false, d.images || []);
-    });
+    chatBubble("user", d.text, "", false, d.images || []);
+    chatAttachUsageChip({ short: "统计中…", long: "本轮结束后显示真实 token 与金额" });
+  });
     chatES.addEventListener("run_start", () => {
       chatHideSteerNotice(); // 新一轮已开始，插队消息正在被处理
       chatStreamText = "";
-      chatStreamEl = null;
       // Pi 一次提问内会连续产生多条 assistant 消息（每轮工具调用后重新推理），
       // 每条都发 run_start。工具折叠条必须跨这些消息累积，否则会碎成一串
       // 「查看 1 个步骤」。真正的新一轮在 chatSend 里用 chatResetRunTools() 清空。
+      // 关键：工具轮次转正出的助手气泡在正文到达前正文为空，它还要继续承接
+      // 后续工具与正文。若在这里无条件置空，它就成了孤儿留在页面上，
+      // 下一个 tool 事件再 chatEnsureToolBubble() 建一条 —— 反复堆积出多个
+      // 带「统计中…」的 reviewer 空白气泡。空白过程气泡必须保留复用。
+      const stillEmpty = chatStreamEl?.isConnected
+        && !chatStreamEl.querySelector(".chat-msg-text").textContent.trim();
+      if (!stillEmpty) chatStreamEl = null;
       chatRunUsage = null;
       chatRunCostCny = 0;
       chatRunCostLabels = new Set();
@@ -3406,11 +3801,16 @@ async function viewSession(file, name) {
       chatHideThinking(); // 正文开始，移除「正在思考」占位
       chatStreamText += d.text;
       if (!chatStreamEl) {
-        // 正文开始：把此前累积的工具步骤折叠条定型，正文另起一条气泡，
-        // 与刷新后「过程块 flush → 正文」的历史渲染顺序一致。
-        chatRunTools = null;
+        // 正文开始：先建正文气泡，再把此前累积的工具步骤条归入气泡内员工名下方，
+        // 作为这条回复的「过程细节」——不再让步骤条夹在用户消息与正文之间。
         chatStreamEl = chatBubble("assistant", "");
+        if (chatRunTools?.isConnected) chatMountProcessInBubble(chatStreamEl, chatRunTools);
+        chatRunTools = null;
+        // 「统计中…」原先挂在思考占位上，占位刚被移除，迁到正文气泡，
+        // 保证统计态连续可见（直到 message_end 换成真实用量）。
+        chatAttachUsageChip({ short: "统计中…", long: "本轮结束后显示真实 token 与金额" });
       }
+      chatToolPlaceholder(chatStreamEl, false); // 正文到达，撤掉「正在执行工具…」占位
       chatStreamEl.querySelector(".chat-msg-text").textContent = chatStreamText;
       chatScroll();
     });
@@ -3432,6 +3832,9 @@ async function viewSession(file, name) {
         }
       }
       chatRenderRunTools();
+      // 纯工具轮次没有正文 delta：首个工具事件就要把员工气泡立起来，
+      // 否则步骤条上方是空的，看起来像员工信息丢了。
+      if (!chatStreamEl) chatEnsureToolBubble();
     });
     chatES.addEventListener("ui_request", (ev) => {
       try { chatRenderUICard(JSON.parse(ev.data)); } catch {}
@@ -3443,14 +3846,15 @@ async function viewSession(file, name) {
       try {
         const d = JSON.parse(ev.data);
         if (d.method === "notify" && d.message) {
-          toast(d.message, d.notifyType === "error" ? "err" : d.notifyType === "warning" ? "warn" : "info");
+          toast(stripAnsi(d.message), d.notifyType === "error" ? "err" : d.notifyType === "warning" ? "warn" : "info");
         } else if (d.method === "setWidget") {
           chatSetWidget(d.id, Array.isArray(d.widgetLines) ? d.widgetLines : []);
         } else if (d.method === "setStatus") {
           chatSetExtStatus(d.id, d.statusText || "");
         } else if (d.method === "setTitle" && d.title) {
+          const title = stripAnsi(d.title);
           const t = $("#sessionDetailTitle");
-          if (t) { t.textContent = d.title; t.title = d.title; }
+          if (t) { t.textContent = title; t.title = title; }
         }
       } catch {}
     });
@@ -3479,35 +3883,51 @@ async function viewSession(file, name) {
           if (d.text) target.dataset.rawText = String(d.text).slice(0, 20000);
         }
         chatSetStatus("err", "响应失败");
+        const usageTarget = chatStreamEl;
         chatStreamEl = null;
         chatStreamText = "";
         if (d.usage) {
           chatRunUsage = mergeUsages(chatRunUsage, d.usage);
           chatRunCostCny += Number(d.cost?.cny) || 0;
           if (d.cost?.label) chatRunCostLabels.add(d.cost.label);
+          chatAttachUsageChip(usageInfo(chatRunUsage, adminFx, chatRunCostCny, [...chatRunCostLabels].join("、")), usageTarget);
           chatUpdateUsageBadge();
         }
         return;
       }
       if (d.text && chatStreamEl) {
         const textEl = chatStreamEl.querySelector(".chat-msg-text");
+        chatToolPlaceholder(chatStreamEl, false);
         textEl.classList.add("rt-rendered"); // 流式气泡建时 rich=false，定格为富文本后要取消 pre-wrap
         textEl.innerHTML = richMessage(d.text);
         chatStreamEl.dataset.rawText = String(d.text).slice(0, 20000); // 供单条手动精简取用
+        // 摘要 key：正文指纹，与刷新后历史渲染一致
+        const sid = chatSummaryKey(d.text);
+        chatStreamEl.dataset.summaryId = sid;
         // 流式气泡建时正文为空，没有「精简」按钮；定格后补上
         if (!chatStreamEl.querySelector(".msg-summary-btn")) {
           const head = chatStreamEl.querySelector(".chat-msg-head");
           if (head) head.insertAdjacentHTML("beforeend", `<button class="msg-ext-btn msg-summary-btn" data-summary-role="chat" onclick="manualSummary(this)" title="对这条消息单独生成精简结论（会额外消耗 token）">${icon("sparkle")}精简</button>`);
         }
         if (chatFile && summaryEnabled(chatFile)) {
-          renderSummary(chatStreamEl, d.text);
+          // 已缓存过就直接回填，不再重复调用 LLM
+          const cached = summaryCacheGet(sid);
+          if (cached) injectSummaryCard(chatStreamEl, cached, ".chat-msg-text", true);
+          else renderSummary(chatStreamEl, d.text, sid);
+        } else {
+          // 未开启自动精简时，若有历史缓存也回填（用户曾手动精简过）
+          summaryCacheEnsure().then(() => {
+            const hit = summaryCacheGet(sid);
+            if (hit && chatStreamEl?.isConnected && !chatStreamEl.querySelector(".rt-summary")) injectSummaryCard(chatStreamEl, hit, ".chat-msg-text", true);
+          });
         }
       } else if (!d.text && chatStreamEl) chatStreamEl.remove();
       if (d.usage) {
         chatRunUsage = mergeUsages(chatRunUsage, d.usage);
         chatRunCostCny += Number(d.cost?.cny) || 0;
         if (d.cost?.label) chatRunCostLabels.add(d.cost.label);
-        // 本轮用量只显示在顶部徽标，不再写底部长文本（与徽标重复且撑高输入区导致闪动）
+        // 顶部徽标 + 员工消息头显示同一份真实用量，不再写底部长文本撑高输入区
+        chatAttachUsageChip(usageInfo(chatRunUsage, adminFx, chatRunCostCny, [...chatRunCostLabels].join("、")));
         chatUpdateUsageBadge();
       }
       chatStreamEl = null;
@@ -3515,12 +3935,25 @@ async function viewSession(file, name) {
     });
     chatES.addEventListener("run_end", (ev) => {
       const d = JSON.parse(ev.data);
-      if (chatStreamEl && !chatStreamEl.querySelector(".chat-msg-text").textContent.trim()) chatStreamEl.remove();
+      if (chatStreamEl && !chatStreamEl.querySelector(".chat-msg-text").textContent.trim()) {
+        // 纯工具轮次（例如点「继续」后只查库、最终没有文本回复）：正文是空壳，
+        // 步骤条已归入气泡内。删掉气泡会连员工名和步骤条一起消失。
+        // 保留气泡并写一句简洁说明，员工名称和状态就一直在工具区上方。
+        if (chatStreamEl.querySelector(".chat-process") && chatToolRecords.length) {
+          chatToolPlaceholder(chatStreamEl, false);
+          chatStreamEl.querySelector(".chat-msg-text").textContent = `已执行 ${chatToolRecords.length} 个步骤（本轮无文本回复）`;
+        } else {
+          chatStreamEl.remove();
+        }
+      }
       if (d.aborted && chatStreamEl) {
         chatStreamEl.querySelector(".chat-msg-text").textContent = (chatStreamText || "") + "  [已停止]";
       }
       chatStreamEl = null;
       chatStreamText = "";
+      // 纯工具轮次不会发 message_end，占位若还留着就会残留到下一轮：
+      // 下一轮 chatShowThinking() 见它 isConnected 会直接 return，导致整轮没有员工气泡。
+      chatHideThinking();
       chatSetRunning(false);
       loadSessions(); // 刷新列表的 token/费用
     });
@@ -5140,6 +5573,16 @@ function scheduleUsageRefresh() {
 // 事件由服务端 sql_event 推送：start → 计时卡片；done/rejected/failed → 按数据源设置的秒数消失（默认 10 秒）
 const SQL_MON = { items: new Map(), tick: null, MAX: 6 };
 
+/**
+ * SQL 监控三态文案。rejected = 安全校验拦截（非法 SQL），failed = 校验通过但连接/语法/超时出错。
+ * 两者必须分开：合法的 SELECT 1 连接失败是执行失败，不是非法拦截。
+ */
+function sqlMonLabel(phase) {
+  if (phase === "rejected") return "非法 SQL 已拦截";
+  if (phase === "failed") return "SQL 执行失败";
+  return "SQL 执行完成";
+}
+
 /** 执行人展示名：优先用服务端补的员工名，回退到原始 actor */
 function sqlMonActor(d) {
   if (!d || typeof d !== "object") return sqlMonActor({ actor: d });
@@ -5200,6 +5643,11 @@ function sqlMonDismiss(id, delay = 0) {
     SQL_MON.items.delete(id);
   }, delay);
 }
+/** 浮动卡片的手动关闭按钮：阻止冒泡，避免误触打开详情弹窗 */
+function sqlMonBindClose(el, id) {
+  const btn = el?.querySelector(".sql-mon-close");
+  if (btn) btn.onclick = (ev) => { ev.stopPropagation(); sqlMonDismiss(id, 0); };
+}
 function sqlMonRender(d) {
   const box = $("#sqlMonitor");
   if (!box || d.notify === false) return;
@@ -5221,10 +5669,11 @@ function sqlMonRender(d) {
     el.dataset.sqlmid = d.sqlId;
     el.title = "点击查看完整 SQL 与详情";
     el.onclick = () => openSqlDetail(d.sqlId);
-    el.innerHTML = `<div class="sql-mon-top"><svg class="icon"><use href="#i-terminal"/></svg><b>SQL 执行中</b><span class="sql-mon-elapsed">已执行 0 秒</span><span class="sql-mon-countdown"></span></div>
+    el.innerHTML = `<div class="sql-mon-top"><svg class="icon"><use href="#i-terminal"/></svg><b>SQL 执行中</b><span class="sql-mon-elapsed">已执行 0 秒</span><span class="sql-mon-countdown"></span><button class="sql-mon-close" type="button" title="关闭这条通知" aria-label="关闭这条通知">×</button></div>
       <div class="sql-mon-line">${sqlMonWhoHtml(d)} 在 <span class="sql-mon-db">${esc(d.dataSourceName || "—")}</span> 库执行 SQL：</div>
       <div class="sql-mon-sql" title="${esc(d.sql || "")}">${esc(d.sql || "—")}</div>`;
     box.appendChild(el);
+    sqlMonBindClose(el, d.sqlId);
     sqlMonEnsureTick();
     return;
   }
@@ -5238,18 +5687,20 @@ function sqlMonRender(d) {
     el.dataset.sqlmid = d.sqlId;
     el.title = "点击查看完整 SQL 与详情";
     el.onclick = () => openSqlDetail(d.sqlId);
-    el.innerHTML = `<div class="sql-mon-top"><svg class="icon"><use href="#i-terminal"/></svg><b>SQL</b><span class="sql-mon-elapsed"></span><span class="sql-mon-countdown"></span></div>
+    el.innerHTML = `<div class="sql-mon-top"><svg class="icon"><use href="#i-terminal"/></svg><b>SQL</b><span class="sql-mon-elapsed"></span><span class="sql-mon-countdown"></span><button class="sql-mon-close" type="button" title="关闭这条通知" aria-label="关闭这条通知">×</button></div>
       <div class="sql-mon-line"></div><div class="sql-mon-sql" title="${esc(d.sql || "")}">${esc(d.sql || "—")}</div>`;
     box.appendChild(el);
   }
   item.data = d;
   const el = document.querySelector(`[data-sqlmid="${d.sqlId}"]`);
+  sqlMonBindClose(el, d.sqlId); // 终态若复用 start 卡片，也确保关闭按钮已绑定
   item.phase = d.phase;
   const bad = d.phase === "rejected" || d.phase === "failed";
+  const blocked = d.phase === "rejected"; // 真正的安全拦截才用红色；执行失败用琥珀色
   if (el) {
     el.classList.remove("running");
-    el.classList.add(bad ? "bad" : "ok");
-    el.querySelector(".sql-mon-top b").textContent = bad ? "非法 SQL 已拦截" : "SQL 执行完成";
+    el.classList.add(bad ? (blocked ? "bad" : "warn") : "ok");
+    el.querySelector(".sql-mon-top b").textContent = sqlMonLabel(d.phase);
     const use = el.querySelector(".sql-mon-top use");
     if (use) use.setAttribute("href", bad ? "#i-circle-alert" : "#i-circle-check");
     const secs = d.durationMs ? (d.durationMs / 1000).toFixed(1) : sqlMonElapsed(item.startAt);
@@ -5261,14 +5712,29 @@ function sqlMonRender(d) {
         + (d.error ? ` · <span class="sql-mon-err">${esc(d.error)}</span>` : "");
     }
   }
-  // 非法 SQL 同时进消息中心；正常 SQL 只浮动
+  // 拦截与执行失败都进消息中心（带 sqlPhase 以便动态渲染标题）；正常 SQL 只浮动
   if (bad) {
     try {
       mcPush({
         key: `sql:${d.sqlId}`, kind: "failed",
-        title: "非法 SQL 已拦截",
+        title: sqlMonLabel(d.phase),
+        sqlPhase: d.phase,
         body: `${sqlMonActor(d)} 在「${d.dataSourceName || "—"}」库执行：${d.sql || "—"}${d.error ? `｜${d.error}` : ""}`.slice(0, 400),
         action: "none",
+        // 详情所需字段随消息一起落 localStorage：浮动卡片 10 秒后自动消失，
+        // 但消息会保留 24 小时，点「详情」不能依赖已经清空的 SQL_MON.items。
+        sqlId: d.sqlId,
+        sql: String(d.sql || "").slice(0, 4000),
+        sqlError: String(d.error || "").slice(0, 800),
+        sqlActor: sqlMonActor(d),
+        sqlDb: d.dataSourceName || "",
+        sqlEnv: d.env || "",
+        sqlDurationMs: Number(d.durationMs) || 0,
+        sqlRowCount: d.rowCount,
+        sqlTruncated: !!d.truncated,
+        sqlNotifySeconds: d.notifySeconds,
+        sqlSessionFile: d.sessionFile || "",
+        sqlSessionName: d.sessionName || "",
       });
     } catch {}
   }
@@ -5277,19 +5743,23 @@ function sqlMonRender(d) {
   const cd = el?.querySelector(".sql-mon-countdown");
   if (cd) cd.textContent = `${Math.ceil(holdMs / 1000)}s 后关闭`;
   sqlMonEnsureTick();
-  // 按数据源配置的秒数消失（默认 10 秒）；非法 SQL 另进消息中心长期留痕
+  // 按数据源配置的秒数消失（默认 10 秒）；拦截/失败另进消息中心长期留痕
   sqlMonDismiss(d.sqlId, holdMs);
 }
 function sqlMonOnEvent(e) {
   try { sqlMonRender(JSON.parse(e.data || "{}")); } catch {}
 }
 
-/** 点浮动卡片：弹窗看完整 SQL、执行人和会话入口 */
-function openSqlDetail(id) {
-  const d = SQL_MON.items.get(id)?.data;
+/**
+ * 点浮动卡片或消息中心「详情」：弹窗看完整 SQL、执行人和会话入口。
+ * dataOverride 用于消息中心——浮动卡片可能已消失，数据改由消息自带字段提供。
+ */
+function openSqlDetail(id, dataOverride = null) {
+  const d = dataOverride || SQL_MON.items.get(id)?.data;
   if (!d) { toast("这条监控已消失", "warn"); return; }
   const bad = d.phase === "rejected" || d.phase === "failed";
-  $("#sqlDetailTitle").textContent = bad ? "非法 SQL 详情" : (d.phase === "start" ? "SQL 执行详情" : "SQL 执行详情");
+  $("#sqlDetailTitle").textContent = d.phase === "rejected" ? "非法 SQL 详情"
+    : d.phase === "failed" ? "SQL 执行失败详情" : "SQL 执行详情";
   $("#sqlDetailSub").textContent = `${sqlMonActor(d)} · ${d.dataSourceName || "—"} · ${d.env || ""}`;
   $("#sqlDetailSql").textContent = d.sql || "—";
   const err = $("#sqlDetailError");
@@ -5299,8 +5769,8 @@ function openSqlDetail(id) {
     const rows = [
       ["执行人", sqlMonActor(d)],
       ["数据源", `${d.dataSourceName || "—"}${d.env ? ` · ${d.env}` : ""}`],
-      ["状态", d.phase === "start" ? "执行中" : bad ? "已拦截 / 失败" : "执行完成"],
-      ["耗时", d.durationMs ? `${(d.durationMs / 1000).toFixed(1)} 秒` : `${sqlMonElapsed(SQL_MON.items.get(id)?.startAt || Date.now())} 秒`],
+      ["状态", d.phase === "start" ? "执行中" : d.phase === "rejected" ? "已拦截" : d.phase === "failed" ? "执行失败" : "执行完成"],
+      ["耗时", d.durationMs ? `${(d.durationMs / 1000).toFixed(1)} 秒` : (dataOverride ? "—" : `${sqlMonElapsed(SQL_MON.items.get(id)?.startAt || Date.now())} 秒`)],
       ["返回行数", d.rowCount !== undefined ? `${d.rowCount} 行${d.truncated ? "（已截断）" : ""}` : "—"],
       ["显示时长", `${sqlMonHoldMs(d) / 1000} 秒`],
       ["事件 ID", d.sqlId || "—"],
@@ -5318,6 +5788,34 @@ function openSqlDetail(id) {
   $("#sqlDetailModal").classList.remove("hidden");
 }
 function closeSqlDetail() { $("#sqlDetailModal")?.classList.add("hidden"); }
+
+/** 消息中心的 SQL 消息：用消息自带的详情字段打开弹窗，不依赖已经消失的浮动卡片 */
+function openSqlDetailFromMessage(m) {
+  if (!m || (!m.sqlId && !m.body)) { toast("这条消息没有可查看的详情", "warn"); return; }
+  const who = m.sqlActor || "";
+  // 老消息（v87 之前）只存了 body，从文案里回捞 SQL，尽量让历史记录也能看详情
+  let sqlText = m.sql || "";
+  if (!sqlText && m.body) {
+    const hit = String(m.body).match(/执行[:：]\s*(.+?)(?:\s*｜|$)/);
+    if (hit) sqlText = hit[1].trim();
+  }
+  openSqlDetail(m.sqlId || m.key || "", {
+    sqlId: m.sqlId || m.key || "",
+    phase: m.sqlPhase || "failed",
+    sql: sqlText,
+    error: m.sqlError || "",
+    actor: who,
+    employeeName: who,
+    dataSourceName: m.sqlDb || "—",
+    env: m.sqlEnv || "",
+    durationMs: m.sqlDurationMs || 0,
+    rowCount: m.sqlRowCount,
+    truncated: !!m.sqlTruncated,
+    notifySeconds: m.sqlNotifySeconds,
+    sessionFile: m.sqlSessionFile || "",
+    sessionName: m.sqlSessionName || "",
+  });
+}
 
 function connectOrgEvents() {
   if (orgES) return;
@@ -5337,7 +5835,12 @@ function connectOrgEvents() {
       if (d.taskId && ["done", "review", "blocked", "cancelled", "timeout", "failed", "aborted"].includes(d.status))
         gcRunFinish(d.taskId, !["failed", "aborted", "timeout", "blocked"].includes(d.status));
       // 浮动消息中心：收集任务事件（完成/失败/待确认/审批）
-      try { mcCollectEvent(e.type || d.type, d); } catch {}
+      const evType = e.type || d.type;
+      try { mcCollectEvent(evType, d); } catch {}
+      // 任务状态可能改变待确认集合，角标要跟着更新（面板未打开时也要更新）
+      if (["task_status", "task_done", "task_failed", "task_created", "approval"].includes(evType)) {
+        try { mcRefreshMonitorBadge(); } catch {}
+      }
     };
     ["task_created","task_assigned","task_status","task_done","task_failed","handoff","trigger_fired","approval","message","employee_usage","chat_run_state"].forEach((ev) => orgES.addEventListener(ev, relabel));
     // SQL 执行监控：右侧浮动消息 + 非法 SQL 进消息中心
@@ -5357,6 +5860,14 @@ function connectOrgEvents() {
         refreshMemoryBadge();
       } catch {}
     });
+    // 系统通知点击：服务端已暂存目标并广播，直接打开对应会话
+    orgES.addEventListener("notify_click", (e) => {
+      try { openNotifyTarget(JSON.parse(e.data || "{}")); } catch {}
+    });
+    // app 可能是在点击之后才启动：补取一次暂存的点击目标
+    api("/api/native-notify/pending-click").then((d) => {
+      if (d?.click) openNotifyTarget(d.click);
+    }).catch(() => {});
     // 群聊任务的 Pi 交互请求：只投递到当前打开的群聊会话，避免串群
     orgES.addEventListener("group_ui_request", (e) => {
       try { const d = JSON.parse(e.data || "{}"); if (gcIsCurrentChat(d)) gcRenderUICard(d); } catch {}
@@ -5923,21 +6434,62 @@ function renderMemoryCenter() {
   body.innerHTML = rows.map(({ g, m, pending, expired }) => {
     const status = pending ? `<span class="mem-status pending">待确认</span>` : expired ? `<span class="mem-status expired">已过期</span>` : `<span class="mem-status active">生效中</span>`;
     const conflict = m.conflict ? `<span class="mem-status conflict">冲突</span>` : "";
+    const empId = esc(g.employeeId);
+    const memId = esc(m.id);
     const actions = pending
-      ? `<button class="btn btn-sm primary" onclick="acceptMemory('${esc(g.employeeId)}','${esc(m.id)}')">采纳</button><button class="btn btn-sm" onclick="dismissMemory('${esc(g.employeeId)}','${esc(m.id)}')">忽略</button>`
-      : `<button class="icon-btn" onclick="cleanMemory('${esc(g.employeeId)}','${esc(m.id)}')" title="整理为规则句">${icon("sparkle")}</button>`;
+      ? `<button class="btn btn-sm primary" onclick="acceptMemory('${empId}','${memId}')">采纳</button><button class="btn btn-sm" onclick="dismissMemory('${empId}','${memId}')">忽略</button>`
+      : `<button class="icon-btn" onclick="cleanMemory('${empId}','${memId}')" title="整理为规则句">${icon("sparkle")}</button>`;
     const meta = `${esc(MEM_SRC_LABEL[m.source] || m.source || "手动")} · ${esc(fmtSessionTime(m.createdAt || m.acceptedAt))}${m.rawContent && m.rawContent !== m.content ? ` · 原话：${esc(m.rawContent)}` : ""}`;
+    const typeOpts = Object.entries(typeLabel).map(([k, v]) => `<option value="${k}"${m.type === k ? " selected" : ""}>${v}</option>`).join("");
+    const editor = `<div class="mem-row-edit hidden">
+      <textarea rows="2" title="记忆内容">${esc(m.content)}</textarea>
+      <select title="记忆类型">${typeOpts}</select>
+      <button class="btn primary btn-sm" onclick="memCenterSave('${empId}','${memId}',this)">保存</button>
+      <button class="btn btn-sm" onclick="memCenterCancel(this)">取消</button>
+    </div>`;
     return `<div class="mc-center-row ${pending ? "is-pending" : ""}">
       <div class="mem-row-head">
         <span class="mem-emp">${esc(g.employeeName || g.employeeId)}</span>
         <span class="mem-type">${esc(typeLabel[m.type] || m.type)}</span>
         ${status}${conflict}
-        <span class="mem-row-actions">${actions}<button class="icon-btn" onclick="deleteMemory('${esc(g.employeeId)}','${esc(m.id)}')" title="删除">${icon("trash")}</button></span>
+        <span class="mem-row-actions"><button class="icon-btn" onclick="memCenterEdit(this)" title="编辑">${icon("edit")}</button>${actions}<button class="icon-btn" onclick="deleteMemory('${empId}','${memId}')" title="删除">${icon("trash")}</button></span>
       </div>
       <div class="mem-row-content">${esc(m.content)}</div>
+      ${editor}
       <div class="mem-row-meta">${meta}</div>
     </div>`;
   }).join("");
+}
+
+/** 记忆中心：就地展开/收起编辑框 */
+function memCenterEdit(btn) {
+  const row = btn.closest(".mc-center-row");
+  const box = row?.querySelector(".mem-row-edit");
+  if (!box) return;
+  const open = box.classList.contains("hidden");
+  box.classList.toggle("hidden", !open);
+  row.classList.toggle("editing", open);
+  if (open) box.querySelector("textarea")?.focus();
+}
+function memCenterCancel(btn) {
+  const row = btn.closest(".mc-center-row");
+  row?.querySelector(".mem-row-edit")?.classList.add("hidden");
+  row?.classList.remove("editing");
+}
+/** 保存手动编辑：生效中的记忆改完立即生效，待确认候选仍保持 pending */
+async function memCenterSave(empId, memId, btn) {
+  const box = btn.closest(".mem-row-edit");
+  const content = box?.querySelector("textarea")?.value.trim();
+  const type = box?.querySelector("select")?.value || "rule";
+  if (!content) { toast("请输入记忆内容", "err"); return; }
+  try {
+    await api(`/api/org/memory/${encodeURIComponent(empId)}`, {
+      method: "POST",
+      body: JSON.stringify({ unlocked: true, mode: "edit", memId, content, type }),
+    });
+    toast("记忆已更新", "ok");
+    await loadMemoryCenter();
+  } catch (e) { toast(e.message, "err"); }
 }
 
 async function renderEdSkills() {
@@ -6439,6 +6991,7 @@ async function deleteGroupChat(groupId, chatId, chatName) {
 async function viewGroupSession(groupId, chatId = MAIN_CHAT_ID) {
   if (chatES) { try { chatES.close(); } catch {} chatES = null; }
   chatFile = null;
+  chatAgentId = "";
   chatSetRunning(false);
   closeSessionMenu();
   closeGroupChatMenu();
@@ -6556,6 +7109,7 @@ function closeGroupChat() {
   gcState.groupId = "";
   gcState.chatId = MAIN_CHAT_ID;
   gcState.host = "modal";
+  chatAgentId = "";
   if (wasSession) {
     sessionActiveOwner = "";
     renderSessionEmpList();
@@ -6663,10 +7217,19 @@ function gcFinalizeStreamReply(msg) {
       <div class="gc-msg-body"><div class="gc-msg-text">${richMessage(body)}</div></div>
       ${usageLine}
     </div>`;
-  if (body.trim()) wrap.dataset.rawText = body.slice(0, 20000);
+  if (body.trim()) {
+    wrap.dataset.rawText = body.slice(0, 20000);
+    const sid = `group:${msg.id || summaryTextKey(`group:${gcState.groupId || ""}`, body)}`;
+    wrap.dataset.summaryId = sid;
+    const cached = summaryCacheGet(sid);
+    if (cached) injectSummaryCard(wrap, cached, ".gc-msg-text", true);
+  }
   gcPendingReplies.delete(msg.ref);
   gcScroll();
-  if (gcState.groupId && gcSummaryEnabled(gcState.groupId)) gcRenderSummary(wrap, body);
+  const sid = wrap.dataset.summaryId;
+  if (gcState.groupId && gcSummaryEnabled(gcState.groupId) && !summaryCacheGet(sid)) {
+    gcRenderSummary(wrap, body, sid);
+  }
 }
 
 /** 追加一条群消息到消息流；scroll=true 时自动滚到底 */
@@ -6692,12 +7255,23 @@ function gcAppendMessage(m, scroll = true, allowSummary = false) {
       <div class="gc-msg-body"><div class="gc-msg-text">${richMessage(body)}</div></div>
       ${usageLine}
     </div>`;
-  if (isReply && !mine && body.trim()) wrap.dataset.rawText = body.slice(0, 20000);
+  const sid = (isReply && !mine && body.trim()) ? `group:${m.id || summaryTextKey(`group:${gcState.groupId || ""}`, body)}` : "";
+  if (sid) {
+    wrap.dataset.summaryId = sid;
+    wrap.dataset.rawText = body.slice(0, 20000);
+    // 刷新回填：命中服务端缓存直接注入，不再调 LLM
+    const cached = summaryCacheGet(sid);
+    if (cached) injectSummaryCard(wrap, cached, ".gc-msg-text", true);
+    else if (!summaryCacheLoaded) summaryCacheEnsure().then(() => {
+      const hit = summaryCacheGet(sid);
+      if (hit && wrap.isConnected && !wrap.querySelector(".rt-summary")) injectSummaryCard(wrap, hit, ".gc-msg-text", true);
+    });
+  }
   box.appendChild(wrap);
   if (scroll) gcScroll();
-  // 精简总结：仅对实时新到的员工回应生成，历史消息不总结（避免一次性大量 token）
+  // 精简总结：已有缓存不再重复生成；仅对无缓存的新回应按开关自动生成
   if (allowSummary && isReply && !mine && gcState.groupId && gcSummaryEnabled(gcState.groupId)) {
-    gcRenderSummary(wrap, body);
+    if (!summaryCacheGet(sid)) gcRenderSummary(wrap, body, sid);
   }
 }
 function gcScroll() { const box = $("#gcMessages"); if (box) box.scrollTop = box.scrollHeight; }
@@ -8509,6 +9083,378 @@ async function installDbDrivers(names) {
   } catch (e) { toast(e.message, "err"); }
 }
 
+// ---------- 插件市场：精选目录（来自 pi.dev/packages，离线内置） ----------
+// 只展示元数据；安装仍走服务端白名单校验与 Pi CLI，前端拿不到任何凭据。
+const PI_MARKET = [
+  { name: "billion-context", source: "npm:billion-context", author: "ranxianglei", type: "package", cat: "上下文/记忆", dl: 400, age: 4, desc: "上下文压缩插件：小窗口也能跑长会话，5 倍省 token，支持 Pi / OpenCode / Codex / Claude Code。", tags: ["压缩", "长会话"] },
+  { name: "pi-mcp-adapter", source: "npm:pi-mcp-adapter", author: "nicopreme", type: "extension", cat: "MCP", dl: 230, age: 29, desc: "为 Pi 接入 Model Context Protocol，让外部 MCP 服务器成为可用的工具与资源。", tags: ["MCP", "工具"] },
+  { name: "modern-web-guidance", source: "npm:modern-web-guidance", author: "paulirish", type: "package", cat: "开发辅助", dl: 130, age: 3, desc: "把最新 Web 开发最佳实践持续注入到你的编码智能体。", tags: ["前端", "规范"] },
+  { name: "pi-web-access", source: "npm:pi-web-access", author: "nicopreme", type: "extension", cat: "联网搜索", dl: 100, age: 18, desc: "网页搜索、URL 抓取、GitHub 克隆、PDF 提取、YouTube 与本地视频理解，支持多家搜索与抓取服务。", tags: ["搜索", "PDF", "视频"] },
+  { name: "pi-subagents", source: "npm:pi-subagents", author: "nicopreme", type: "extension", cat: "子代理", dl: 82, age: 11, desc: "单代理委派与脚本化多代理工作流，把复杂任务拆给多个 Pi 协作完成。", tags: ["委派", "工作流"] },
+  { name: "pi-mcp-extension", source: "npm:pi-mcp-extension", author: "irahardianto", type: "extension", cat: "MCP", dl: 54, age: 5, desc: "轻量完整的 MCP 扩展：stdio / SSE / Streamable HTTP、OAuth 2.1、惰性或即时连接。", tags: ["MCP", "OAuth"] },
+  { name: "pi-sleep-agent", source: "npm:pi-sleep-agent", author: "aydinnyunus", type: "extension", cat: "上下文/记忆", dl: 39, age: 27, desc: "为 Pi 增加可审阅的睡眠与梦境周期，整理并沉淀长期记忆。", tags: ["记忆", "复盘"] },
+  { name: "openwiki", source: "npm:openwiki", author: "basproul", type: "package", cat: "开发辅助", dl: 34, age: 28, desc: "用 DeepAgents 文档智能体为代码库生成并持续维护 OpenWiki。", tags: ["文档", "知识库"] },
+  { name: "context-mode", source: "npm:context-mode", author: "mksglu", type: "package", cat: "上下文/记忆", dl: 27, age: 0.4, desc: "本地免费的上下文节省方案：沙箱代码执行、FTS5 搜索与会话连续性。", tags: ["压缩", "搜索"] },
+  { name: "pi-deltabox", source: "npm:pi-deltabox", author: "xeonliu", type: "package", cat: "开发辅助", dl: 26, age: 0.8, desc: "Agent 原生沙箱会话，支持 diff / commit / abort，由 deltabox-lite 驱动。", tags: ["沙箱", "隔离"] },
+  { name: "@dietrichgebert/ponytail", source: "npm:@dietrichgebert/ponytail", author: "dietrichgebert", type: "skill", cat: "技能/主题", dl: 21, age: 30, desc: "懒人高级开发模式：最好的代码，是你从没写过的代码。", tags: ["技能", "极简"] },
+  { name: "cc-safety-net", source: "npm:cc-safety-net", author: "kenryu", type: "package", cat: "安全", dl: 20, age: 0.5, desc: "编码智能体 CLI 钩子：拦截破坏性命令与敏感文件访问。", tags: ["安全", "拦截"] },
+  { name: "pi-claude-bridge", source: "npm:pi-claude-bridge", author: "elidickinson", type: "extension", cat: "开发辅助", dl: 20, age: 2, desc: "通过 Agent SDK 把 Claude Code 作为 Pi 的模型提供方。", tags: ["模型", "桥接"] },
+  { name: "@juicesharp/rpiv-ask-user-question", source: "npm:@juicesharp/rpiv-ask-user-question", author: "juicesharp", type: "extension", cat: "技能/主题", dl: 20, age: 7, desc: "让模型以结构化问卷代替猜测，提供带类型的选项而非自由输入。", tags: ["问答", "交互"] },
+  { name: "glimpseui", source: "npm:glimpseui", author: "haza", type: "prompt", cat: "技能/主题", dl: 19, age: 180, desc: "脚本与智能体的原生微 UI：跨平台 WebView 窗口与双向 JSON 通信。", tags: ["UI", "提示词"] },
+  { name: "@postman/postman-plugin", source: "npm:@postman/postman-plugin", author: "gouthamaj", type: "package", cat: "开发辅助", dl: 19, age: 0.3, desc: "Postman 官方 API 工程技能包，适用于 Pi 及多家编码智能体。", tags: ["API", "技能"] },
+  { name: "@onkernel/browser-loop", source: "npm:@onkernel/browser-loop", author: "masnwilliams", type: "extension", cat: "联网搜索", dl: 18, age: 90, desc: "浏览器工具集：通用工具目录、按模型编译、Kernel 浏览器执行与 Pi 绑定。", tags: ["浏览器", "工具"] },
+  { name: "@tintinweb/pi-subagents", source: "npm:@tintinweb/pi-subagents", author: "tintinweb", type: "extension", cat: "子代理", dl: 14, age: 10, desc: "类 Claude Code 子代理：并行执行、实时组件、舰队视图与运行中引导。", tags: ["子代理", "并行"] },
+  { name: "pi-lens", source: "npm:pi-lens", author: "apmantza", type: "extension", cat: "开发辅助", dl: 12, age: 6, desc: "实时代码反馈：LSP、linter、格式化、类型检查与结构分析。", tags: ["LSP", "检查"] },
+  { name: "pi-simplify", source: "npm:pi-simplify", author: "mdevy", type: "extension", cat: "开发辅助", dl: 10, age: 120, desc: "审查最近改动的代码，提升清晰度、一致性与可维护性。", tags: ["重构", "评审"] },
+  { name: "@datadog/pi-plugin", source: "npm:@datadog/pi-plugin", author: "datadog", type: "package", cat: "MCP", dl: 9, age: 30, desc: "通过预配置 Datadog MCP 在对话中查询日志、指标、追踪与看板。", tags: ["可观测", "MCP"] },
+  { name: "@agimon-ai/po-web-components", source: "npm:@agimon-ai/po-web-components", author: "agiflow-ai", type: "theme", cat: "技能/主题", dl: 7, age: 39, desc: "Po 仪表盘共享 Web 组件与主题令牌，基于 Radix 与 shadcn 风格。", tags: ["主题", "组件"] },
+  { name: "@gotgenes/pi-permission-system", source: "npm:@gotgenes/pi-permission-system", author: "gotgenes", type: "extension", cat: "安全", dl: 6, age: 1, desc: "为 Pi 增加权限强制校验的扩展，限制工具与路径的可用范围。", tags: ["权限", "安全"] },
+  { name: "pi-web-search", source: "npm:pi-web-search", author: "ttttmr", type: "extension", cat: "联网搜索", dl: 5, age: 30, desc: "Provider 原生网页搜索：Gemini、xAI Grok、OpenAI Responses、Anthropic、DeepSeek 等。", tags: ["搜索", "多Provider"] },
+];
+const MKT_CATS = ["全部", "联网搜索", "MCP", "上下文/记忆", "子代理", "开发辅助", "安全", "技能/主题"];
+let MKT_STATE = { tab: "discover", cat: "全部", sort: "hot", q: "" };
+let PKG_DETAIL_SOURCE = "";
+// 安装/更新等过程状态：直接贴在对应卡片上展示，不再用“正在安装”的系统提示打断操作。
+const PKG_BUSY = new Map();
+let pkgBusyTimer = null;
+
+function marketDl(dl) { return dl >= 100 ? `${(dl / 100).toFixed(1)}M/月` : `${Math.round(dl * 10)}K/月`; }
+function marketAge(a) { return a < 1 ? "今天更新" : a < 30 ? `${a} 天前` : `${Math.round(a / 30)} 个月前`; }
+function marketInitial(name) { return String(name || "").replace(/^@/, "").split("/").pop().slice(0, 2).toUpperCase(); }
+function marketHue(source) { return (PI_MARKET.findIndex((p) => p.source === source) * 47 + 200) % 360; }
+function isMarketInstalled(source) { return PI_PKGS.some((p) => p.source === source); }
+
+function pkgBusy(source) { return PKG_BUSY.get(source) || null; }
+function pkgBusyElapsed(source) {
+  const b = pkgBusy(source);
+  return b ? Math.max(0, Math.floor((Date.now() - b.startedAt) / 1000)) : 0;
+}
+function pkgBusyText(source) {
+  const b = pkgBusy(source);
+  return b ? `${b.label}，已用 ${pkgBusyElapsed(source)} 秒` : "";
+}
+function pkgBusyStart(source, label) {
+  PKG_BUSY.set(source, { label, startedAt: Date.now() });
+  if (!pkgBusyTimer) {
+    pkgBusyTimer = setInterval(() => {
+      document.querySelectorAll("[data-pkg-busy]").forEach((el) => {
+        el.textContent = pkgBusyText(el.dataset.pkgBusy);
+      });
+      if (!PKG_BUSY.size) { clearInterval(pkgBusyTimer); pkgBusyTimer = null; }
+    }, 1000);
+  }
+  refreshPkgViews();
+}
+function pkgBusyEnd(source) {
+  PKG_BUSY.delete(source);
+  refreshPkgViews();
+}
+function refreshPkgViews() {
+  renderMktCounts();
+  renderMarketCats();
+  renderMarket();
+  renderPiPackages();
+  const detail = $("#pkgDetailModal");
+  if (detail && !detail.classList.contains("hidden") && PKG_DETAIL_SOURCE) openPkgDetail(PKG_DETAIL_SOURCE);
+}
+function renderMktCounts() {
+  const total = $("#mktCount"), hero = $("#mktInstalledHeroCount"), tab = $("#mktInstalledCount");
+  if (total) total.textContent = PI_MARKET.length;
+  if (hero) hero.textContent = PI_PKGS.length;
+  if (tab) tab.textContent = PI_PKGS.length;
+}
+function setMktTab(tab) {
+  MKT_STATE.tab = tab === "installed" ? "installed" : "discover";
+  $("#mktDiscover")?.classList.toggle("hidden", MKT_STATE.tab !== "discover");
+  $("#mktInstalled")?.classList.toggle("hidden", MKT_STATE.tab !== "installed");
+  document.querySelectorAll(".mkt-tab").forEach((b) => b.classList.toggle("active", b.dataset.mktTab === MKT_STATE.tab));
+  if (MKT_STATE.tab === "discover") renderMarket(); else renderPiPackages();
+}
+function openPkgCustomInstall() {
+  setMktTab("installed");
+  const el = $("#pkgCustomInstall");
+  if (el) {
+    el.classList.remove("hidden");
+    setTimeout(() => $("#piPkgSource")?.focus(), 0);
+  }
+}
+function togglePkgCustomInstall() { openPkgCustomInstall(); }
+function setMktCat(cat) { MKT_STATE.cat = cat; renderMarketCats(); renderMarket(); }
+function renderMarketCats() {
+  const box = $("#mktCats");
+  if (!box) return;
+  box.innerHTML = MKT_CATS.map((c) => `<button class="mkt-cat ${MKT_STATE.cat === c ? "active" : ""}" onclick="setMktCat('${esc(c)}')">${esc(c)}</button>`).join("");
+}
+
+function renderMarket() {
+  const grid = $("#mktGrid");
+  if (!grid) return;
+  const input = $("#mktSearch");
+  if (input) MKT_STATE.q = input.value || "";
+  const sortSel = $("#mktSort");
+  if (sortSel) MKT_STATE.sort = sortSel.value || "hot";
+  const q = MKT_STATE.q.toLowerCase().trim();
+  let items = PI_MARKET.filter((p) => {
+    const catOk = MKT_STATE.cat === "全部" || p.cat === MKT_STATE.cat;
+    const qOk = !q || [p.name, p.author, p.desc, p.source, ...(p.tags || [])].join(" ").toLowerCase().includes(q);
+    return catOk && qOk;
+  });
+  if (MKT_STATE.sort === "hot") items.sort((a, b) => b.dl - a.dl);
+  else if (MKT_STATE.sort === "new") items.sort((a, b) => a.age - b.age);
+  else items.sort((a, b) => a.name.localeCompare(b.name));
+  renderMktCounts();
+  if (!items.length) { grid.innerHTML = `<div class="mkt-empty">没有匹配的插件，换个关键词或分类试试。</div>`; return; }
+  grid.innerHTML = items.map((p) => {
+    const src = esc(p.source), done = isMarketInstalled(p.source), busy = pkgBusy(p.source);
+    return `<article class="mkt-card ${done && !busy ? "installed" : ""} ${busy ? "busy" : ""}" style="--mkt-hue:${marketHue(p.source)}" onclick="${busy ? "" : `openPkgDetail('${src}')`}">
+      <div class="mkt-card-top">
+        <span class="mkt-logo">${esc(marketInitial(p.name))}</span>
+        <div class="mkt-card-title"><b>${esc(p.name)}</b><span>by ${esc(p.author)} · ${esc(p.type)}</span></div>
+        ${busy ? "" : done ? `<span class="mkt-installed-badge">✓ 已安装</span>` : `<span class="mkt-type">${esc(p.cat)}</span>`}
+      </div>
+      <p class="mkt-desc">${esc(p.desc)}</p>
+      <div class="mkt-tags">${(p.tags || []).slice(0, 3).map((t) => `<span>${esc(t)}</span>`).join("")}</div>
+      <div class="mkt-card-foot">
+        <span class="mkt-stats">↓ ${esc(marketDl(p.dl))} · ${esc(marketAge(p.age))}</span>
+        ${busy
+          ? `<button class="mkt-install busy" disabled onclick="event.stopPropagation()"><span class="mkt-spinner"></span><span data-pkg-busy="${src}">${esc(pkgBusyText(p.source))}</span></button>`
+          : `<button class="mkt-install ${done ? "installed" : ""}" onclick="event.stopPropagation();${done ? `setMktTab('installed')` : `piPkgInstallFromMarket('${src}')`}">${done ? "管理" : "安装"}</button>`}
+      </div>
+      ${busy ? `<div class="mkt-progress"><i></i></div>` : ""}
+    </article>`;
+  }).join("");
+}
+
+function openPkgDetail(source) {
+  const p = PI_MARKET.find((x) => x.source === source);
+  if (!p) return;
+  PKG_DETAIL_SOURCE = source;
+  const modal = $("#pkgDetailModal");
+  if (!modal) return;
+  const icon = $("#pkgDetailIcon");
+  icon.textContent = marketInitial(p.name);
+  icon.style.background = `hsl(${marketHue(source)} 65% 50% / .15)`;
+  icon.style.color = `hsl(${marketHue(source)} 65% 45%)`;
+  $("#pkgDetailName").textContent = p.name;
+  $("#pkgDetailSub").textContent = `by ${p.author} · ${p.type} · ${p.cat}`;
+  const done = isMarketInstalled(source), busy = pkgBusy(source);
+  $("#pkgDetailBody").innerHTML = `<div class="pkg-detail-desc">${esc(p.desc)}</div>
+    <div class="pkg-detail-tags">${(p.tags || []).map((t) => `<span>${esc(t)}</span>`).join("")}</div>
+    <div class="pkg-detail-grid"><div><span>热度</span><b>${esc(marketDl(p.dl))}</b></div><div><span>更新</span><b>${esc(marketAge(p.age))}</b></div><div><span>状态</span><b>${busy ? esc(busy.label) + "中…" : done ? "已安装" : "未安装"}</b></div></div>
+    <div class="pkg-detail-cmd"><span>安装命令</span><code>pi install ${esc(source)}</code></div>`;
+  const btn = $("#pkgDetailInstallBtn");
+  btn.classList.toggle("hidden", done || !!busy);
+  $("#pkgDetailHint").textContent = busy ? `${busy.label}中，请稍候；进度会显示在插件卡片上` : done ? "已安装，可在「已安装」页签中更新、停用或卸载" : "安装后新建会话或任务才会加载";
+  modal.classList.remove("hidden");
+}
+function closePkgDetail() { $("#pkgDetailModal")?.classList.add("hidden"); PKG_DETAIL_SOURCE = ""; }
+async function pkgDetailInstall() { const src = PKG_DETAIL_SOURCE; closePkgDetail(); if (src) await piPkgInstallFromMarket(src); }
+async function piPkgInstallFromMarket(source) { if (pkgBusy(source)) return; await piPkgInstall(source); }
+
+// ---------- Pi 包管理：安装 / 卸载 / 更新 / 启停 ----------
+let PI_PKGS = [];
+
+function pkgShowOutput(text, ok = true) {
+  const el = $("#piPkgOutput");
+  if (!el) return;
+  el.className = `pkg-output ${ok ? "ok" : "err"}`;
+  el.textContent = String(text || "").slice(0, 3000) || (ok ? "完成" : "操作失败");
+}
+
+async function loadPiPackages() {
+  const box = $("#piPkgList");
+  try {
+    const d = await api("/api/pi-packages");
+    PI_PKGS = d.packages || [];
+    const cli = $("#piPkgCliState");
+    if (cli) {
+      cli.textContent = d.cliAvailable ? "Pi CLI 正常" : "Pi CLI 不可用";
+      cli.title = d.warning || (d.settingsPath ? `配置：${d.settingsPath}` : "");
+    }
+    if (d.warning) pkgShowOutput(d.warning, false);
+    renderMktCounts();
+    renderPiPackages();
+    renderMarketCats();
+    renderMarket();
+  } catch (e) {
+    if (box) box.innerHTML = `<div class="pkg-empty">${esc(e.message)}</div>`;
+    toast(e.message, "err");
+  }
+}
+
+function renderPiPackages() {
+  const box = $("#piPkgList");
+  if (!box) return;
+  if (!PI_PKGS.length) {
+    box.innerHTML = `<div class="pkg-empty">还没有安装包。点击右上角「自定义安装」，或在「发现」页签中选择插件安装。</div>`;
+    return;
+  }
+  box.innerHTML = PI_PKGS.map((p) => {
+    const src = esc(p.source), busy = pkgBusy(p.source);
+    return `<div class="pkg-card ${p.enabled ? "" : "disabled"} ${busy ? "busy" : ""}">
+      <div class="pkg-top">
+        <div class="pkg-title"><span class="pkg-icon"><svg class="icon"><use href="#i-box"/></svg></span>
+          <div><b>${esc(p.name)}</b><span class="pkg-source">${src}</span></div></div>
+        <span class="pkg-status ${busy ? "busy" : p.enabled ? "on" : "off"}">${busy ? `<span class="mkt-spinner"></span> <span data-pkg-busy="${src}">${esc(pkgBusyText(p.source))}</span>` : p.enabled ? "已启用" : "已停用"}</span>
+      </div>
+      <div class="pkg-meta"><span class="badge">${esc(String(p.type || "").toUpperCase())}</span>
+        <span>${p.installed ? "已安装" : "未安装"}</span>
+        ${(p.filters || []).length ? `<span>过滤：${esc(p.filters.join("、"))}</span>` : ""}
+        ${p.orphan ? `<span>配置已移除</span>` : ""}
+      </div>
+      ${p.installedPath ? `<div class="pkg-path" title="${esc(p.installedPath)}">${esc(p.installedPath)}</div>` : ""}
+      <div class="pkg-actions">
+        ${p.configurable ? `<button class="btn btn-sm" ${busy ? "disabled" : ""} onclick="openPkgConfig('${src}')"><svg class="icon"><use href="#i-sliders"/></svg>配置</button>` : ""}
+        <button class="btn btn-sm" ${busy ? "disabled" : ""} onclick="piPkgAction('update','${src}')">更新</button>
+        <button class="btn btn-sm" ${busy ? "disabled" : ""} onclick="piPkgAction('toggle','${src}',${p.enabled ? "false" : "true"})">${p.enabled ? "停用" : "启用"}</button>
+        <button class="btn btn-sm danger" ${busy ? "disabled" : ""} onclick="piPkgRemove('${src}')">卸载</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function fillPiPackage(source) {
+  const input = $("#piPkgSource");
+  if (!input) return;
+  input.value = source;
+  input.focus();
+}
+
+function pkgErrText(v, fallback) {
+  return String(v || fallback || "操作失败").replace(/\s+/g, " ").slice(0, 160);
+}
+
+async function piPkgInstall(marketSource = "") {
+  const input = $("#piPkgSource");
+  const source = (marketSource || input?.value || "").trim();
+  if (!source) { toast("请输入包源", "err"); return; }
+  if (pkgBusy(source)) return;
+  pkgBusyStart(source, "安装");
+  try {
+    const d = await api("/api/pi-packages", { method: "POST", body: JSON.stringify({ action: "install", source }) });
+    if (!d.ok) {
+      if (!marketSource) pkgShowOutput(d.output || "安装失败", false);
+      toast(`安装失败：${pkgErrText(d.output)}`, "err");
+      return;
+    }
+    if (input && !marketSource) input.value = "";
+    if (!marketSource) pkgShowOutput(d.output || "安装完成");
+    toast(`已安装 ${source}，新建会话后生效`, "ok");
+    await loadPiPackages();
+  } catch (e) {
+    if (!marketSource) pkgShowOutput(e.message, false);
+    toast(`安装失败：${pkgErrText(e.message)}`, "err");
+  } finally {
+    pkgBusyEnd(source);
+  }
+}
+
+async function piPkgAction(action, source, enabled, label) {
+  const word = label || ({ update: "更新", remove: "卸载", toggle: enabled ? "启用" : "停用" }[action] || action);
+  if (pkgBusy(source)) return;
+  pkgBusyStart(source, word);
+  try {
+    const d = await api("/api/pi-packages", { method: "POST", body: JSON.stringify({ action, source, enabled }) });
+    if (!d.ok) { toast(`${word}失败：${pkgErrText(d.output)}`, "err"); return; }
+    toast(`${word}完成，新建会话后生效`, "ok");
+    await loadPiPackages();
+  } catch (e) { toast(`${word}失败：${pkgErrText(e.message)}`, "err"); }
+  finally { pkgBusyEnd(source); }
+}
+
+// ---------- 插件配置：字段与路径由服务端白名单决定，这里只渲染表单 ----------
+let PKG_CONFIG_SOURCE = "";
+
+async function openPkgConfig(source) {
+  const modal = $("#pkgConfigModal");
+  if (!modal) return;
+  PKG_CONFIG_SOURCE = source;
+  $("#pkgConfigTitle").textContent = "插件设置";
+  $("#pkgConfigSub").textContent = source;
+  const body = $("#pkgConfigBody");
+  body.innerHTML = `<div class="skeleton-line" style="margin:18px"></div>`;
+  $("#pkgConfigSave")?.classList.remove("hidden");
+  modal.classList.remove("hidden");
+  try {
+    const d = await api(`/api/pi-packages/config?source=${encodeURIComponent(source)}`);
+    if (PKG_CONFIG_SOURCE !== source) return;
+    $("#pkgConfigTitle").textContent = d.label || "插件设置";
+    body.innerHTML = (d.fields || []).map((f) => {
+      const label = esc(f.label || f.key), hint = esc(f.hint || ""), key = esc(f.key);
+      let control = "";
+      if (f.type === "bool") {
+        control = `<label class="pkg-config-toggle"><input type="checkbox" data-pkg-field="${key}" ${f.value ? "checked" : ""}><span>${f.value ? "已开启" : "已关闭"}</span></label>`;
+      } else if (f.type === "enum") {
+        control = `<select data-pkg-field="${key}">${(f.options || []).map((o) => `<option value="${esc(o)}" ${o === f.value ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
+      } else {
+        control = `<input type="text" data-pkg-field="${key}" value="${esc(String(f.value ?? ""))}">`;
+      }
+      return `<div class="pkg-config-row"><div class="pkg-config-label"><b>${label}</b><span>${hint}</span></div>${control}</div>`;
+    }).join("") || `<div class="pkg-empty">这个插件暂无可配置项。</div>`;
+    for (const el of body.querySelectorAll('input[type="checkbox"][data-pkg-field]')) {
+      el.addEventListener("change", () => {
+        const s = el.parentElement?.querySelector("span");
+        if (s) s.textContent = el.checked ? "已开启" : "已关闭";
+      });
+    }
+  } catch (e) {
+    if (PKG_CONFIG_SOURCE !== source) return;
+    body.innerHTML = `<div class="pkg-empty">加载配置失败：${esc(e.message)}</div>`;
+    $("#pkgConfigSave")?.classList.add("hidden");
+  }
+}
+
+function closePkgConfig() {
+  $("#pkgConfigModal")?.classList.add("hidden");
+  PKG_CONFIG_SOURCE = "";
+}
+
+async function savePkgConfig() {
+  const source = PKG_CONFIG_SOURCE;
+  if (!source) return;
+  const values = {};
+  for (const el of $$("#pkgConfigBody [data-pkg-field]")) {
+    values[el.dataset.pkgField] = el.type === "checkbox" ? el.checked : el.value;
+  }
+  const btn = $("#pkgConfigSave");
+  if (btn) { btn.disabled = true; btn.textContent = "保存中…"; }
+  try {
+    const d = await api("/api/pi-packages", { method: "POST", body: JSON.stringify({ action: "setConfig", source, values }) });
+    if (!d.ok) { toast("保存失败", "err"); return; }
+    toast(d.changed?.length ? `已保存 ${d.changed.length} 项设置，新会话生效` : "设置没有变化", "ok");
+    closePkgConfig();
+  } catch (e) {
+    toast(`保存失败：${pkgErrText(e.message)}`, "err");
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerHTML = "保存设置"; }
+  }
+}
+
+async function piPkgRemove(source) {
+  const ok = await appConfirm({
+    title: "卸载插件包", message: `确定从 Pi 中卸载 ${source}？`,
+    detail: "会移除个人配置中的包声明；已下载文件可能保留。操作前自动备份配置。",
+    okText: "确认卸载", tone: "danger",
+  });
+  if (ok) await piPkgAction("remove", source, undefined, "卸载");
+}
+
+async function piPkgUpdateAll() {
+  const ok = await appConfirm({
+    title: "更新全部包", message: "执行 pi update --extensions",
+    detail: "会联网检查所有已安装包，可能需要几分钟。", okText: "开始更新", tone: "info", icon: "refresh",
+  });
+  if (!ok) return;
+  try {
+    toast("正在更新全部包…");
+    const d = await api("/api/pi-packages", { method: "POST", body: JSON.stringify({ action: "update" }) });
+    if (!d.ok) { pkgShowOutput(d.output || "更新失败", false); toast("更新失败", "err"); return; }
+    pkgShowOutput(d.output || "更新完成");
+    toast("更新完成，新建会话后生效", "ok");
+    await loadPiPackages();
+  } catch (e) { pkgShowOutput(e.message, false); toast(e.message, "err"); }
+}
+
 async function loadDataSources() {
   const box = $("#dsList");
   if (!box) return;
@@ -8807,10 +9753,11 @@ const COMMANDS = [
   { group: "导航", label: "协作中心", hint: "消息与交接", icon: "activity", run: () => switchTab("collab") },
   { group: "导航", label: "自主工作", hint: "定时自动开工", icon: "zap", run: () => switchTab("autonomous") },
   { group: "导航", label: "知识库", hint: "组织共享知识", icon: "database", run: () => switchTab("knowledge") },
-  { group: "导航", label: "会话中心", hint: "浏览历史会话", icon: "clock", run: () => switchTab("sessions") },
+  { group: "导航", label: "会话中心", hint: "浏览历史会话（N）", icon: "clock", run: () => switchTab("sessions") },
   { group: "导航", label: "专注模式", hint: "只显示会话中心，最大化工作区（Alt+F / Esc 退出）", icon: "focus", run: () => toggleFocusMode() },
   { group: "导航", label: "管家", hint: "问系统配置、让它代劳", icon: "sparkle", run: () => openButler() },
   { group: "导航", label: "设置编辑", hint: "编辑配置 JSON", icon: "sliders", run: () => switchTab("settings") },
+  { group: "导航", label: "通知设置", hint: "任务完成的桌面通知与提示音", icon: "bell", run: () => switchTab("notifications") },
   { group: "导航", label: "模型与认证", hint: "管理模型端点", icon: "cpu", run: () => switchTab("models") },
   { group: "操作", label: "新增模型", hint: "配置一个新的模型端点", icon: "plus", run: () => { switchTab("models"); setTimeout(openAddModel, 120); } },
   { group: "操作", label: "新增员工", hint: "创建一个数字员工", icon: "plus", run: () => { switchTab("employees"); setTimeout(() => openEmployeeModal(), 120); } },
@@ -8823,6 +9770,512 @@ const COMMANDS = [
   { group: "外观", label: "切换浅色主题", hint: "明亮界面", icon: "sun", run: () => applyTheme("light") },
   { group: "外观", label: "切换深色主题", hint: "护眼界面", icon: "moon", run: () => applyTheme("dark") },
 ];
+
+// ---------- 快捷键自定义（Esc 为系统保留键，不可改） ----------
+const SHORTCUTS_KEY = "pi-admin-shortcuts";
+// 侧栏全部菜单页（来自 TAB_TITLES）+ 4 个全局浮层操作；未配置的默认留空＝未设置
+const SHORTCUT_DEFAULTS = { command: "mod+k", focus: "alt+f", sessions: "n", msg: "m", butler: "b" };
+const SHORTCUT_DEFS = [
+  { id: "command", label: "命令面板", hint: "打开 / 关闭命令面板", group: "全局操作" },
+  { id: "focus", label: "专注模式", hint: "最大化会话中心，Esc 退出", group: "全局操作" },
+  { id: "msg", label: "消息中心", hint: "唤起 / 收起消息中心", group: "全局操作" },
+  { id: "butler", label: "管家", hint: "唤起 / 收起浮动管家", group: "全局操作" },
+  ...Object.entries(TAB_TITLES).map(([id, label]) => ({ id, label, hint: `快速跳转到「${label}」`, group: "菜单导航" })),
+];
+let shortcutMap = {};
+let shortcutCaptureId = null;
+
+function isTypingTarget(t) {
+  return !!(t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable));
+}
+/** 从键盘事件生成规范键位串：mod=⌘/Ctrl，alt=⌥/Alt，单键用物理码避免 macOS Option 特殊字符 */
+function shortcutFromEvent(e) {
+  if (["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(e.key)) return null;
+  const parts = [];
+  if (e.metaKey || e.ctrlKey) parts.push("mod");
+  if (e.altKey) parts.push("alt");
+  if (e.shiftKey) parts.push("shift");
+  let k = "";
+  const code = e.code || "";
+  if (/^Key[A-Z]$/.test(code)) k = code.slice(3).toLowerCase();
+  else if (/^Digit[0-9]$/.test(code)) k = code.slice(5);
+  else if (/^F\d{1,2}$/.test(code)) k = code.toLowerCase();
+  else k = (e.key || "").toLowerCase();
+  if (k === " ") k = "space";
+  if (!k) return null;
+  parts.push(k);
+  return parts.join("+");
+}
+function shortcutDisplay(spec) {
+  if (!spec) return "未设置";
+  const isMac = /Mac|iPhone|iPad/.test(navigator.platform || "");
+  return spec.split("+").map((p) => {
+    if (p === "mod") return isMac ? "⌘" : "Ctrl";
+    if (p === "alt") return isMac ? "⌥" : "Alt";
+    if (p === "shift") return isMac ? "⇧" : "Shift";
+    return p.length === 1 ? p.toUpperCase() : p;
+  }).join(isMac ? "" : "+");
+}
+function loadShortcuts() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(SHORTCUTS_KEY) || "{}") || {}; } catch {}
+  shortcutMap = {};
+  // 老用户已存的键位保留；新项默认取 SHORTCUT_DEFAULTS，没有则留空（未设置）
+  for (const d of SHORTCUT_DEFS) shortcutMap[d.id] = typeof saved[d.id] === "string" ? saved[d.id] : (SHORTCUT_DEFAULTS[d.id] || "");
+  applyShortcutBadges();
+}
+function saveShortcuts() {
+  try { localStorage.setItem(SHORTCUTS_KEY, JSON.stringify(shortcutMap)); } catch {}
+  applyShortcutBadges();
+  renderShortcutList();
+}
+function applyShortcutBadges() {
+  // 侧栏固定角标：command / focus / butler，未设置则隐藏
+  $$("[data-shortcut-badge]").forEach((el) => {
+    const spec = shortcutMap[el.dataset.shortcutBadge];
+    el.classList.toggle("hidden", !spec);
+    if (spec) el.textContent = shortcutDisplay(spec);
+  });
+  // 菜单页角标：有快捷键才动态插入 kbd，未设置不显示
+  $$(".nav-item[data-tab]").forEach((btn) => {
+    const spec = shortcutMap[btn.dataset.tab];
+    let kbd = btn.querySelector(":scope > kbd.nav-shortcut");
+    if (!spec) { if (kbd) kbd.remove(); return; }
+    if (!kbd) { kbd = document.createElement("kbd"); kbd.className = "nav-shortcut"; btn.appendChild(kbd); }
+    kbd.textContent = shortcutDisplay(spec);
+  });
+  // 命令面板：给已设快捷键的命令项补上键位提示
+  const labelToId = Object.fromEntries(SHORTCUT_DEFS.map((d) => [d.label, d.id]));
+  for (const c of COMMANDS) {
+    const base = COMMON_CMD_HINTS[c.label];
+    if (!base) continue;
+    const spec = shortcutMap[labelToId[c.label]];
+    c.hint = spec ? `${base}（${shortcutDisplay(spec)}）` : base;
+  }
+}
+const COMMON_CMD_HINTS = {
+  "会话中心": "浏览历史会话",
+  "专注模式": "只显示会话中心，最大化工作区",
+  "管家": "问系统配置、让它代劳",
+};
+function runShortcut(id) {
+  if (id === "command") $("#commandModal").classList.contains("hidden") ? openCommandPalette() : closeCommandPalette();
+  else if (id === "focus") toggleFocusMode();
+  else if (id === "msg") toggleMsgCenter();
+  else if (id === "butler") toggleButlerFloat();
+  else switchTab(id); // 其余均为菜单页 tab
+}
+function renderShortcutList() {
+  const box = $("#shortcutList");
+  if (!box) return;
+  let html = "", lastGroup = "";
+  for (const d of SHORTCUT_DEFS) {
+    if (d.group !== lastGroup) { html += `<div class="shortcut-group">${esc(d.group)}</div>`; lastGroup = d.group; }
+    const spec = shortcutMap[d.id];
+    html += `<div class="shortcut-row">
+      <div class="shortcut-info"><strong>${esc(d.label)}</strong><span>${esc(d.hint)}</span></div>
+      <button class="shortcut-key ${spec ? "" : "unset"} ${shortcutCaptureId === d.id ? "capturing" : ""}" data-shortcut="${d.id}" onclick="startShortcutCapture('${d.id}')">${shortcutCaptureId === d.id ? "请按键…" : esc(shortcutDisplay(spec))}</button>
+      <button class="btn ghost btn-sm" onclick="resetOneShortcut('${d.id}')" title="恢复此项默认">↺</button>
+    </div>`;
+  }
+  box.innerHTML = html;
+}
+function startShortcutCapture(id) {
+  shortcutCaptureId = id;
+  renderShortcutList();
+  toast("请按下新的组合键，Esc 取消", "info");
+}
+function cancelShortcutCapture() { shortcutCaptureId = null; renderShortcutList(); }
+function applyCapturedShortcut(spec) {
+  const id = shortcutCaptureId;
+  shortcutCaptureId = null;
+  const conflict = SHORTCUT_DEFS.find((d) => d.id !== id && shortcutMap[d.id] === spec);
+  if (conflict) { toast(`「${conflict.label}」已占用该键位，请换一个`, "err"); renderShortcutList(); return; }
+  shortcutMap[id] = spec;
+  saveShortcuts();
+  toast(`已设置为 ${shortcutDisplay(spec)}`, "ok");
+}
+function resetOneShortcut(id) {
+  if (!SHORTCUT_DEFS.some((x) => x.id === id)) return;
+  shortcutMap[id] = SHORTCUT_DEFAULTS[id] || "";
+  saveShortcuts();
+}
+function resetShortcuts() {
+  for (const d of SHORTCUT_DEFS) shortcutMap[d.id] = SHORTCUT_DEFAULTS[d.id] || "";
+  saveShortcuts();
+  toast("快捷键已恢复默认", "ok");
+}
+loadShortcuts();
+
+// ---------- 桌面通知 + 提示音（配置存本地，触发挂在 mcPush） ----------
+const NOTIF_KEY = "pi-admin-notifications";
+// 事件清单与消息中心 kind 对齐；done/failed/confirm/approval 是任务类，默认开
+const NOTIF_EVENTS = [
+  { kind: "done", label: "任务完成", desc: "任务执行成功" },
+  { kind: "failed", label: "任务失败 / 受阻", desc: "执行失败或受阻" },
+  { kind: "confirm", label: "待你确认", desc: "任务需要验收确认" },
+  { kind: "approval", label: "待你审批", desc: "有审批请求待处理" },
+  { kind: "message", label: "员工回复", desc: "员工在会话里回复了你" },
+  { kind: "mention", label: "群聊 @我", desc: "员工在群里提到你" },
+  { kind: "memory", label: "待确认记忆", desc: "新记忆需确认才注入" },
+  { kind: "info", label: "其它通知", desc: "其余一般通知" },
+];
+// 常规事件只渲染一份：开关与时机同时作用于系统通知和浏览器通知，避免页面里两列重复卡片
+const COMMON_NOTIFY_EVENTS = NOTIF_EVENTS.map((e) => ({ ...e, onlyBrowser: e.kind === "mention" || e.kind === "memory" }));
+const AUTO_NOTIFY_DEFAULT_EVENTS = { done: false, failed: true, confirm: true, approval: true, info: false, message: false };
+// 单个事件的提醒时机：空=跟随全局；always/background=单独覆盖
+const EVENT_WHEN_OPTIONS = [["", "跟随全局"], ["always", "总是提醒"], ["background", "仅后台"]];
+function cleanEventWhen(m) {
+  const out = {};
+  if (m && typeof m === "object") for (const [k, v] of Object.entries(m)) if (v === "always" || v === "background") out[k] = v;
+  return out;
+}
+function eventWhenControl(scope, kind, value) {
+  const cur = value === "always" || value === "background" ? value : "";
+  const opts = EVENT_WHEN_OPTIONS.map(([v, label]) => `<option value="${v}" ${cur === v ? "selected" : ""}>${label}</option>`).join("");
+  return `<div class="event-when-wrap"><span>时机</span><select class="event-when${cur ? " has-override" : ""}" onchange="eventWhenChange('${scope}','${kind}',this.value)" title="提醒时机：跟随全局 / 总是提醒 / 仅后台">${opts}</select></div>`;
+}
+function eventWhenChange(scope, kind, value) {
+  const v = value === "always" || value === "background" ? value : "";
+  if (scope === "auto") { autoCfg.eventWhen[kind] = v; syncAutoCfg(); return; }
+  // 常规事件的时机和全局时机一样，两种通知共用；改任一侧都同步到另一侧
+  notifCfg.eventWhen[kind] = v;
+  nativeCfg.eventWhen[kind] = v;
+  saveNotifCfg();
+  saveNativeCfg();
+}
+function renderCommonEvents() {
+  const box = $("#commonEventList");
+  if (!box) return;
+  box.innerHTML = COMMON_NOTIFY_EVENTS.map((e) => {
+    const on = e.onlyBrowser ? notifCfg.events[e.kind] !== false : (nativeCfg.events?.[e.kind] !== false);
+    return `<div class="shortcut-row" title="${esc(e.desc)}">
+      <label class="pkg-config-toggle"><input type="checkbox" data-common-kind="${e.kind}" ${on ? "checked" : ""} onchange="commonEventChange('${e.kind}', this.checked)"><span></span></label>
+      <div class="shortcut-info"><strong>${esc(e.label)}</strong><span>${esc(e.desc)}${e.onlyBrowser ? " · 仅浏览器" : ""}</span></div>
+      ${eventWhenControl("common", e.kind, notifCfg.eventWhen[e.kind])}
+    </div>`;
+  }).join("");
+}
+function commonEventChange(kind, checked) {
+  if (kind === "mention" || kind === "memory") {
+    // 浏览器通知专有事件：系统通知不投递这类事件，开关只写浏览器配置
+    notifCfg.events[kind] = !!checked;
+    saveNotifCfg();
+    return;
+  }
+  notifCfg.events[kind] = !!checked;
+  nativeCfg.events[kind] = !!checked;
+  saveNotifCfg();
+  saveNativeCfg();
+}
+const NOTIF_DEFAULTS = { enabled: false, sound: true, when: "background", eventWhen: {}, auto: { enabled: true, events: { ...AUTO_NOTIFY_DEFAULT_EVENTS }, eventWhen: {} } };
+let notifCfg = {};
+let notifAudioCtx = null;
+let autoCfg = { enabled: true, events: { ...AUTO_NOTIFY_DEFAULT_EVENTS }, eventWhen: {} };
+let notifyPageForeground = false; // 与服务端同步：页面是否被看到，决定 background 时机是否静默
+
+function loadNotifCfg() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(NOTIF_KEY) || "{}") || {}; } catch {}
+  const savedAuto = saved.auto && typeof saved.auto === "object" ? saved.auto : {};
+  notifCfg = {
+    ...NOTIF_DEFAULTS, ...saved,
+    eventWhen: cleanEventWhen(saved.eventWhen),
+    auto: { enabled: savedAuto.enabled !== false, events: { ...AUTO_NOTIFY_DEFAULT_EVENTS, ...(savedAuto.events || {}) }, eventWhen: cleanEventWhen(savedAuto.eventWhen) },
+  };
+  if (!saved.events || typeof saved.events !== "object") {
+    notifCfg.events = Object.fromEntries(NOTIF_EVENTS.map((e) => [e.kind, true]));
+  } else {
+    notifCfg.events = { ...Object.fromEntries(NOTIF_EVENTS.map((e) => [e.kind, true])), ...saved.events };
+  }
+  autoCfg = { enabled: notifCfg.auto.enabled, events: { ...notifCfg.auto.events }, eventWhen: { ...notifCfg.auto.eventWhen } };
+  renderNotifUI();
+}
+function saveNotifCfg() {
+  try { localStorage.setItem(NOTIF_KEY, JSON.stringify(notifCfg)); } catch {}
+  renderNotifUI();
+}
+/** 通知权限状态：unsupported / denied / granted / default */
+function notifPermission() {
+  if (typeof Notification === "undefined") return "unsupported";
+  return Notification.permission;
+}
+function renderNotifyTiming() {
+  const when = $("#notifWhen");
+  if (when) when.value = notifCfg.when || "background";
+  const hint = $("#notifWhenHint");
+  if (hint) {
+    hint.textContent = notifCfg.when === "always"
+      ? "默认总弹 · 事件可覆盖"
+      : notifyPageForeground ? "默认前台静默 · 可覆盖" : "默认后台提醒 · 可覆盖";
+  }
+}
+function renderNotifUI() {
+  const enabled = $("#notifEnabled"), sound = $("#notifSound");
+  if (enabled) enabled.checked = !!notifCfg.enabled;
+  if (sound) sound.checked = !!notifCfg.sound;
+  renderNotifyTiming();
+  const perm = notifPermission();
+  const hint = $("#notifPermHint");
+  if (hint) {
+    hint.textContent = perm === "granted" ? "已授权" : perm === "denied" ? "权限被拒绝 · 点右侧查看开启步骤" : perm === "unsupported" ? "浏览器不支持桌面通知" : "尚未授权";
+    hint.style.color = perm === "granted" ? "var(--green)" : perm === "denied" ? "var(--red)" : "var(--text-3)";
+  }
+  const chip = $("#browserStatusChip");
+  if (chip) {
+    const on = !!notifCfg.enabled && perm === "granted";
+    chip.textContent = perm === "unsupported" ? "浏览器 · 不支持" : perm === "denied" ? "浏览器 · 权限被拒" : on ? "浏览器 · 已启用" : "浏览器 · 未启用";
+    chip.classList.toggle("on", on);
+    chip.classList.toggle("warn", perm === "denied");
+  }
+  const permBtn = $("#notifPermBtn");
+  if (permBtn) {
+    permBtn.classList.toggle("hidden", perm === "granted" || perm === "unsupported");
+    permBtn.disabled = false; // 被拒绝时也要可点：弹开启指引并可重新检测
+    permBtn.textContent = perm === "denied" ? "查看开启方法" : "授权通知";
+    permBtn.classList.toggle("primary", perm === "default");
+  }
+  renderCommonEvents();
+}
+function notifConfigChange() {
+  notifCfg.enabled = !!$("#notifEnabled")?.checked;
+  notifCfg.sound = !!$("#notifSound")?.checked;
+  notifCfg.when = $("#notifWhen")?.value || "background";
+  nativeCfg.when = notifCfg.when;
+  saveNotifCfg();
+  saveNativeCfg(); // 提醒时机是全局配置，同步给服务端，系统通知也跟着变
+  if (notifCfg.enabled && notifPermission() === "default") notifRequestPermission();
+}
+async function notifRequestPermission() {
+  if (notifPermission() === "unsupported") { toast("当前浏览器不支持桌面通知", "err"); return; }
+  if (notifPermission() === "denied") { openNotifGuide(); return; }
+  try {
+    const r = await Notification.requestPermission();
+    renderNotifUI();
+    if (r === "granted") toast("通知已授权", "ok");
+    else toast("未授权，桌面通知不会弹出", "warn");
+  } catch (e) { toast("授权失败：" + e.message, "err"); }
+}
+/** 授权按钮统一入口：未授权直接请求；被拒绝时弹开启指引（浏览器不允许 JS 重新弹框） */
+function notifPermAction() {
+  const perm = notifPermission();
+  if (perm === "unsupported") { toast("当前浏览器不支持桌面通知", "err"); return; }
+  if (perm === "granted") { toast("通知已授权", "ok"); return; }
+  if (perm === "denied") { openNotifGuide(); return; }
+  notifRequestPermission();
+}
+function openNotifGuide() { $("#notifGuideModal")?.classList.remove("hidden"); }
+function closeNotifGuide() { $("#notifGuideModal")?.classList.add("hidden"); }
+/** 用户在浏览器设置里改完后重新读取权限，无需刷新页面 */
+async function notifRecheckPermission() {
+  const perm = notifPermission();
+  if (perm === "granted") {
+    closeNotifGuide();
+    renderNotifUI();
+    toast("通知已授权，可以开始接收提醒了", "ok");
+    return;
+  }
+  if (perm === "default") {
+    closeNotifGuide();
+    await notifRequestPermission();
+    return;
+  }
+  if (perm === "unsupported") {
+    toast("当前浏览器不支持桌面通知", "err");
+    return;
+  }
+  toast("还是被拒绝状态，请按上面的步骤把通知改成「允许」后再试", "warn");
+}
+/** Web Audio 生成短提示音，无需外部音频文件 */
+function notifPlaySound(kind) {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    if (!notifAudioCtx) notifAudioCtx = new Ctx();
+    if (notifAudioCtx.state === "suspended") notifAudioCtx.resume();
+    const fail = kind === "failed";
+    const notes = fail ? [440, 330] : [660, 880];
+    notes.forEach((freq, i) => {
+      const osc = notifAudioCtx.createOscillator();
+      const gain = notifAudioCtx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      const t0 = notifAudioCtx.currentTime + i * 0.14;
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(0.18, t0 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.13);
+      osc.connect(gain).connect(notifAudioCtx.destination);
+      osc.start(t0); osc.stop(t0 + 0.14);
+    });
+  } catch {}
+}
+/** 通知点击后直达对应会话：群聊走群聊会话，其余走 Pi 会话文件 */
+async function openNotifyTarget(target) {
+  if (!target || typeof target !== "object") return;
+  const t = target.target && typeof target.target === "object" ? target.target : target;
+  if (!t.groupId && !t.file) return;
+  try { window.focus(); } catch {}
+  switchTab("sessions");
+  try { await loadSessions(); } catch {}
+  try {
+    if (t.groupId) {
+      await viewGroupSession(String(t.groupId), String(t.chatId || MAIN_CHAT_ID));
+      toast("已打开通知对应的群聊会话", "ok");
+    } else {
+      const file = String(t.file);
+      const s = sessionsCache.find((x) => x.file === file) || groupSessions().find((x) => x.file === file);
+      if (s?.isGroup) await viewGroupSession(s.groupId, s.chatId);
+      else await viewSession(file, s?.name || "");
+      toast("已打开通知对应的会话", "ok");
+    }
+  } catch (e) { toast("打开会话失败：" + (e?.message || "未知错误"), "err"); }
+}
+/** 由 mcPush 调用：按配置决定是否弹系统通知 + 播放提示音 */
+function maybeNotify(m) {
+  if (!notifCfg.enabled || !m) return;
+  const kind = String(m.kind || "info");
+  const isAuto = !!m.auto && autoCfg.enabled !== false;
+  const events = isAuto ? autoCfg.events : notifCfg.events;
+  if (events[kind] === false) return;
+  const override = isAuto ? autoCfg.eventWhen?.[kind] : notifCfg.eventWhen?.[kind];
+  const when = override === "always" || override === "background" ? override : notifCfg.when;
+  if (when === "background" && !document.hidden) return;
+  if (notifCfg.sound) notifPlaySound(kind);
+  if (notifPermission() === "granted") {
+    try {
+      const target = m.target || (m.groupId ? { groupId: m.groupId, chatId: m.chatId || MAIN_CHAT_ID } : m.file ? { file: m.file } : null);
+      const n = new Notification(m.title || "Pi Admin 提醒", {
+        body: String(m.body || "").slice(0, 160),
+        tag: String(m.key || `pi-${Date.now()}`),
+        silent: !notifCfg.sound,
+        data: target || {},
+      });
+      n.onclick = () => {
+        try { openNotifyTarget(n.data || target); } catch {}
+        try { window.focus(); } catch {} try { n.close(); } catch {}
+      };
+    } catch {}
+  }
+}
+function notifTest() {
+  if (notifCfg.sound) notifPlaySound("done");
+  if (notifPermission() === "granted") {
+    try { new Notification("Pi Admin 测试通知", { body: "看到这条就说明桌面通知可用了", tag: "pi-notif-test" }); toast("测试通知已发送", "ok"); }
+    catch (e) { toast("通知发送失败：" + e.message, "err"); }
+  } else toast("提示音已播放；桌面通知需先授权", "warn");
+}
+
+// ---------- 系统通知（服务端直发 macOS 通知中心，不依赖浏览器授权） ----------
+const AUTO_NOTIFY_EVENTS = [
+  { kind: "done", label: "例行完成", desc: "定时巡检 / 群聊 / SOP 完成（默认静音）" },
+  { kind: "failed", label: "失败 / 受阻", desc: "异常仍提醒，默认开" },
+  { kind: "confirm", label: "待确认", desc: "需要人工验收" },
+  { kind: "approval", label: "待审批", desc: "工具执行需要确认" },
+  { kind: "message", label: "例行回复", desc: "自主任务会话里的员工回复（默认静音）" },
+  { kind: "info", label: "其它提醒", desc: "任务交接等其它事件" },
+];
+let nativeCfg = { enabled: false, sound: true, when: "background", events: {}, eventWhen: {}, platform: "", icon: false, auto: { enabled: true, events: { ...AUTO_NOTIFY_DEFAULT_EVENTS }, eventWhen: {} } };
+function loadNativeCfg() {
+  api("/api/native-notify").then((r) => {
+    if (!r?.ok) return;
+    nativeCfg = {
+      enabled: !!r.config?.enabled,
+      sound: r.config?.sound !== false,
+      when: r.config?.when === "always" ? "always" : "background",
+      events: r.config?.events || {},
+      eventWhen: cleanEventWhen(r.config?.eventWhen),
+      platform: r.platform || "",
+      icon: !!r.appIcon,
+      auto: { enabled: r.config?.auto?.enabled !== false, events: { ...AUTO_NOTIFY_DEFAULT_EVENTS, ...(r.config?.auto?.events || {}) }, eventWhen: cleanEventWhen(r.config?.auto?.eventWhen) },
+    };
+    notifyPageForeground = !!r.foreground;
+    notifCfg.when = nativeCfg.when;
+    notifCfg.eventWhen = { ...nativeCfg.eventWhen };
+    autoCfg = { enabled: nativeCfg.auto.enabled, events: { ...nativeCfg.auto.events }, eventWhen: { ...nativeCfg.auto.eventWhen } };
+    renderNotifUI(); renderNativeUI(); renderAutoUI();
+  }).catch(() => {});
+}
+function renderNativeUI() {
+  const en = $("#nativeEnabled"), snd = $("#nativeSound"), hint = $("#nativeNotifyHint");
+  if (en) en.checked = !!nativeCfg.enabled;
+  if (snd) snd.checked = !!nativeCfg.sound;
+  const mac = nativeCfg.platform === "darwin";
+  if (hint) {
+    const iconText = nativeCfg.icon ? "Pi Admin 图标" : "服务端直发";
+    const timingText = nativeCfg.when === "always" ? "总是提醒" : notifyPageForeground ? "前台静默" : "后台提醒";
+    hint.textContent = mac
+      ? (nativeCfg.enabled ? `已启用 · ${iconText} · ${timingText}` : "未启用")
+      : "仅 macOS 可用（当前非 macOS）";
+    hint.style.color = !mac ? "var(--text-3)" : nativeCfg.enabled ? "var(--green)" : "var(--text-3)";
+  }
+  const chip = $("#nativeStatusChip");
+  if (chip) {
+    const on = mac && nativeCfg.enabled;
+    chip.textContent = !mac ? "系统通知 · 仅 macOS" : on ? "系统通知 · 已启用" : "系统通知 · 未启用";
+    chip.classList.toggle("on", on);
+  }
+  renderCommonEvents();
+}
+function renderAutoUI() {
+  const en = $("#autoSeparateEnabled");
+  if (en) en.checked = autoCfg.enabled !== false;
+  const chip = $("#autoStatusChip");
+  if (chip) {
+    const separate = autoCfg.enabled !== false;
+    chip.textContent = separate ? "自主任务 · 独立策略" : "自主任务 · 跟随常规";
+    chip.classList.toggle("on", separate);
+  }
+  const hint = $("#autoPolicyHint");
+  if (hint) hint.textContent = autoCfg.enabled !== false ? "完成静音 · 异常提醒" : "跟随常规事件规则";
+  const box = $("#autoEventList");
+  if (box) {
+    box.innerHTML = AUTO_NOTIFY_EVENTS.map((e) => `
+      <div class="shortcut-row" title="${esc(e.desc)}">
+        <label class="pkg-config-toggle"><input type="checkbox" data-auto-kind="${e.kind}" ${autoCfg.events[e.kind] !== false ? "checked" : ""} onchange="autoEventChange('${e.kind}', this.checked)"><span></span></label>
+        <div class="shortcut-info"><strong>${esc(e.label)}</strong><span>${esc(e.desc)}</span></div>
+        ${eventWhenControl("auto", e.kind, autoCfg.eventWhen[e.kind])}
+      </div>`).join("");
+  }
+}
+function saveNativeCfg() {
+  api("/api/native-notify", { method: "POST", body: JSON.stringify(nativeCfg) }).then(() => renderNativeUI()).catch((e) => toast(e.message, "err"));
+}
+/** 自主任务策略同时写服务端（系统通知）和本浏览器（浏览器通知），避免两条通道行为不一致 */
+function syncAutoCfg() {
+  const auto = { enabled: autoCfg.enabled !== false, events: { ...autoCfg.events }, eventWhen: { ...autoCfg.eventWhen } };
+  nativeCfg.auto = auto;
+  notifCfg.auto = { enabled: auto.enabled, events: { ...auto.events }, eventWhen: { ...auto.eventWhen } };
+  saveNativeCfg();
+  saveNotifCfg();
+  renderAutoUI();
+}
+function nativeCfgChange() {
+  nativeCfg.enabled = !!$("#nativeEnabled")?.checked;
+  nativeCfg.sound = !!$("#nativeSound")?.checked;
+  saveNativeCfg();
+}
+function autoCfgChange() { autoCfg.enabled = !!$("#autoSeparateEnabled")?.checked; syncAutoCfg(); }
+function autoEventChange(kind, checked) { autoCfg.events[kind] = !!checked; syncAutoCfg(); }
+function nativeNotifyTest(auto = false) {
+  api("/api/native-notify/test", { method: "POST", body: JSON.stringify({ auto: !!auto }) }).then((r) => {
+    if (r?.ok) toast(auto ? "自主任务测试通知已发出，看右上角通知中心" : "系统通知已发出，看右上角通知中心", "ok");
+    else toast(r?.platform !== "darwin" ? "仅 macOS 支持系统通知" : "发送失败，请检查服务日志", "err");
+  }).catch((e) => toast(e.message, "err"));
+}
+loadNotifCfg();
+loadNativeCfg();
+renderAutoUI();
+/** 页面可见性实时上报：when=background 时服务端据此决定要不要弹系统通知 */
+function reportNotifyFocus(background = document.hidden) {
+  notifyPageForeground = !background;
+  api("/api/native-notify/focus", { method: "POST", body: JSON.stringify({ background }) }).catch(() => {});
+  renderNotifyTiming();
+  renderNativeUI();
+}
+document.addEventListener("visibilitychange", () => reportNotifyFocus());
+window.addEventListener("pagehide", () => reportNotifyFocus(true));
+reportNotifyFocus();
+
 let cmdIndex = 0;
 let cmdMatches = [];
 
@@ -8854,35 +10307,26 @@ function runCommand(i) {
 
 $("#commandInput")?.addEventListener("input", (e) => renderCommands(e.target.value));
 document.addEventListener("keydown", (e) => {
-  // ⌘K / Ctrl+K 打开命令面板
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+  // 录制快捷键时：任意按键即录入（Esc 取消），不走正常分发
+  if (shortcutCaptureId) {
     e.preventDefault();
-    $("#commandModal").classList.contains("hidden") ? openCommandPalette() : closeCommandPalette();
+    if (e.key === "Escape") { cancelShortcutCapture(); return; }
+    const spec = shortcutFromEvent(e);
+    if (spec) applyCapturedShortcut(spec);
     return;
   }
-  // Alt+F 切换专注模式
-  if (e.altKey && !e.metaKey && !e.ctrlKey && e.key.toLowerCase() === "f") {
-    e.preventDefault();
-    toggleFocusMode();
-    return;
-  }
-  // M 唤起/收起浮动消息中心（输入框内不触发）
-  if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "m") {
-    const t = e.target;
-    const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
-    if (!typing && $("#commandModal")?.classList.contains("hidden")) {
+  // 统一分发：按当前映射匹配快捷键
+  const spec = shortcutFromEvent(e);
+  if (spec) {
+    const typing = isTypingTarget(e.target);
+    const cmdOpen = !$("#commandModal")?.classList.contains("hidden");
+    const bare = !spec.includes("+"); // 无修饰键的单键
+    for (const d of SHORTCUT_DEFS) {
+      if (shortcutMap[d.id] !== spec) continue;
+      // 命令面板项任何时候可 toggle；其余在面板打开时不触发，单键在输入框内不触发
+      if (d.id !== "command" && (cmdOpen || (bare && typing))) continue;
       e.preventDefault();
-      toggleMsgCenter();
-      return;
-    }
-  }
-  // B 唤起/收起浮动管家（输入框内不触发）
-  if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "b") {
-    const t = e.target;
-    const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
-    if (!typing && $("#commandModal")?.classList.contains("hidden")) {
-      e.preventDefault();
-      toggleButlerFloat();
+      runShortcut(d.id);
       return;
     }
   }
@@ -8891,6 +10335,7 @@ document.addEventListener("keydown", (e) => {
     if ($("#msgCenterPanel") && !$("#msgCenterPanel").classList.contains("hidden")) closeMsgCenter();
     else if ($("#groupInfoModal") && !$("#groupInfoModal").classList.contains("hidden")) closeGroupInfo();
     else if ($("#groupModal") && !$("#groupModal").classList.contains("hidden")) closeGroupModal();
+    else if ($("#notifGuideModal") && !$("#notifGuideModal").classList.contains("hidden")) closeNotifGuide();
     else if (!$("#confirmModal").classList.contains("hidden")) resolveConfirm(false);
     else if (!$("#sopStartModal").classList.contains("hidden")) closeSopStart();
     else if (!gcSopState.collapsed && $("#gcSopPanel")) { gcSopState.collapsed = true; gcSopRender(); }
@@ -8944,6 +10389,7 @@ async function refreshAll() {
     if ($("#view-collab").classList.contains("active")) await loadCollab();
     if ($("#view-autonomous").classList.contains("active")) await loadTriggers();
     if ($("#view-knowledge").classList.contains("active")) await loadKnowledge();
+    if ($("#view-packages").classList.contains("active")) await loadPiPackages();
     toast("数据已刷新", "ok");
   } catch (e) { toast(e.message, "err"); }
 }
@@ -9324,7 +10770,7 @@ const MC_STORE_KEY = "pi-admin-msg-center";
 const MC_MSG_TTL_MS = 24 * 60 * 60 * 1000;   // 未读消息 24 小时过期
 const MC_UI_TTL_MS = 10 * 60 * 1000;         // Pi 交互请求最长挂 10 分钟，过期不再占着消息中心
 const MC_DONE_TTL_MS = 6 * 60 * 60 * 1000;   // 已完成任务在监控里保留 6 小时
-const MC_STATE = { tab: "messages" };
+const MC_STATE = { tab: "messages", confirmTaskIds: new Set() };
 
 function mcLoad() {
   try {
@@ -9358,24 +10804,50 @@ function mcPush(msg) {
   let list = mcLoad();
   list = list.filter((m) => m.key !== msg.key); // 同任务同状态只保留最新一条
   const id = msg.id || `mc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  list.unshift({ ...msg, id, at: Date.now(), read: false });
+  const entry = { ...msg, id, at: Date.now(), read: false };
+  list.unshift(entry);
   if (list.length > 200) list = list.slice(0, 200); // 兜底上限，防止极端堆积
   mcSave(list);
   mcRefreshBadge();
   if (!$("#msgCenterPanel")?.classList.contains("hidden")) mcRender();
+  try { maybeNotify(entry); } catch {}
 }
 function mcUnreadCount() { return mcPrune(mcLoad()).length; }
 
+/**
+ * 角标 = 未读消息 + 监控里需要确认但消息列表尚未覆盖的任务。
+ * 同一任务如果在未读消息里已有提醒，只算一次，避免重复计数。
+ */
+function mcBadgeCounts() {
+  const msgs = mcPrune(mcLoad());
+  const msgTaskIds = new Set(msgs.map((m) => String(m.taskId || "")).filter(Boolean));
+  let extraConfirm = 0;
+  for (const id of MC_STATE.confirmTaskIds) if (!msgTaskIds.has(id)) extraConfirm++;
+  return { msg: msgs.length, monitor: MC_STATE.confirmTaskIds.size, extraConfirm, total: msgs.length + extraConfirm };
+}
 function mcRefreshBadge() {
-  const n = mcUnreadCount();
+  const { msg, monitor, extraConfirm, total } = mcBadgeCounts();
   const badge = $("#mcFabBadge");
   if (!badge) return;
-  if (n > 0) { badge.textContent = n > 99 ? "99+" : String(n); badge.classList.remove("hidden"); }
+  if (total > 0) { badge.textContent = total > 99 ? "99+" : String(total); badge.classList.remove("hidden"); }
   else badge.classList.add("hidden");
+  badge.title = `未读消息 ${msg} · 待确认任务 ${monitor}`;
   const tabCount = $("#mcTabMsgCount");
-  if (tabCount) { tabCount.textContent = String(n); tabCount.classList.toggle("hidden", n === 0); }
+  if (tabCount) { tabCount.textContent = String(msg); tabCount.classList.toggle("hidden", msg === 0); }
+  const monitorCount = $("#mcTabMonitorCount");
+  if (monitorCount) { monitorCount.textContent = String(monitor); monitorCount.classList.toggle("hidden", monitor === 0); }
   const hint = $("#mcFootHint");
-  if (hint && MC_STATE.tab === "messages") hint.textContent = `未读 ${n} · 消息保留 24 小时，已读即移除`;
+  if (hint && MC_STATE.tab === "messages") hint.textContent = `未读 ${msg} · 待确认任务 ${extraConfirm} · 消息保留 24 小时，已读即移除`;
+}
+/** 独立于面板刷新待确认任务集合：面板没打开时角标也能正确点亮 */
+async function mcRefreshMonitorBadge() {
+  let tasks = [];
+  try { tasks = await api("/api/org/tasks"); } catch { return; }
+  if (!Array.isArray(tasks)) return;
+  MC_STATE.confirmTaskIds = new Set(
+    tasks.filter((t) => ["review", "blocked"].includes(t.status)).map((t) => String(t.id))
+  );
+  mcRefreshBadge();
 }
 
 /** 打开某条群聊即视作已读：清掉该群的 @我 提醒，避免看完还亮着红点 */
@@ -9446,7 +10918,10 @@ function openMsgCenter() {
   // 打开即把管家收起，避免两个浮层叠在一起
   if ($("#butlerFloat") && !$("#butlerFloat").classList.contains("hidden")) closeButlerFloat();
   mcRefreshBadge();
-  mcRender();
+  // 外部角亮着但消息列表为空时，直接落到有待确认任务的监控页签
+  const c = mcBadgeCounts();
+  if (c.msg === 0 && c.monitor > 0) mcSwitchTab("monitor");
+  else mcRender();
 }
 function closeMsgCenter() {
   const panel = $("#msgCenterPanel");
@@ -9502,16 +10977,19 @@ function mcRenderMessages() {
   }
   body.innerHTML = list.map((m) => {
     const k = MC_KIND[m.kind] || MC_KIND.info;
-    const canDetail = !!m.taskId;
+    const isSql = !!(m.sqlId || m.sqlPhase);
+    const canDetail = !!m.taskId || isSql;
+    // SQL 消息带 sqlPhase：按当前三态规则动态渲染标题，避免历史文案把执行失败叫成非法拦截
+    const mcTitle = m.sqlPhase ? sqlMonLabel(m.sqlPhase) : (m.title || k.label);
     return `<div class="mc-item ${m.read ? "" : "unread"}" role="button" tabindex="0" data-mc-msg="${mcEsc(m.id)}" title="点击进入会话">
       <span class="mc-item-dot" style="background:${k.color}"></span>
       <span class="mc-item-main">
-        <span class="mc-item-title">${mcEsc(m.title || k.label)}</span>
+        <span class="mc-item-title">${mcEsc(mcTitle)}</span>
         <span class="mc-item-body">${mcEsc(m.body || "")}</span>
         <span class="mc-item-meta">${mcEsc(k.label)}${m.taskTitle ? " · " + mcEsc(m.taskTitle) : ""}</span>
       </span>
       <span class="mc-item-side">
-        ${canDetail ? `<button class="mc-row-detail" data-mc-msg-detail="${mcEsc(m.id)}" title="查看任务详情">详情</button>` : ""}
+        ${canDetail ? `<button class="mc-row-detail" data-mc-msg-detail="${mcEsc(m.id)}" title="${isSql ? "查看 SQL 详情" : "查看任务详情"}">详情</button>` : ""}
         <span class="mc-item-time">${mcAgo(m.at)}</span>
       </span>
     </div>`;
@@ -9535,6 +11013,8 @@ async function mcRenderMonitor() {
   const needConfirm = tasks.filter((t) => ["review", "blocked"].includes(t.status));
   const running = tasks.filter((t) => t.status === "doing");
   const recentDone = tasks.filter(isRecentDone);
+  MC_STATE.confirmTaskIds = new Set(needConfirm.map((t) => String(t.id)));
+  mcRefreshBadge();
   const hint = $("#mcFootHint");
   if (hint) hint.textContent = `待确认 ${needConfirm.length} · 执行中 ${running.length} · 近6小时完成(人工) ${recentDone.length}`;
 
@@ -9594,6 +11074,8 @@ async function mcNavigate(m) {
       return;
     }
     if (m.kind === "memory") { switchTab("memoryCenter"); return; }
+    // SQL 消息没有关联任务，点整条也打开详情（而不是默默标记已读）
+    if (m.sqlId || m.sqlPhase) { openSqlDetailFromMessage(m); return; }
     if (m.taskId) { await mcGotoTask(m.taskId, { taskTitle: m.taskTitle }); return; }
     if (m.file) { await openTaskSession(m.file, m.title || "会话", "jump"); }
   } catch (e) { toast(e.message, "err"); }
@@ -9618,7 +11100,10 @@ async function mcOpenMessageDetail(id) {
   mcRefreshBadge();
   if (!$("#msgCenterPanel")?.classList.contains("hidden")) mcRender();
   closeMsgCenter();
-  try { await viewTask(m.taskId); } catch (e) { toast(e.message, "err"); }
+  try {
+    if (m.sqlId || m.sqlPhase) openSqlDetailFromMessage(m);
+    else await viewTask(m.taskId);
+  } catch (e) { toast(e.message, "err"); }
 }
 function mcMarkAllRead() {
   mcSave([]);
@@ -9660,25 +11145,36 @@ function mcCollectEvent(type, d) {
   const taskId = d.taskId || "";
   const note = d.note || "";
   const at = d.at || new Date().toISOString();
+  // 会话定位随消息落 localStorage：浏览器通知点击后能直达对应会话
+  const sessionFile = String(d.sessionFile || "");
+  const groupId = String(d.groupId || "");
+  const chatId = String(d.chatId || MAIN_CHAT_ID);
+  const jump = groupId ? { groupId, chatId } : sessionFile ? { file: sessionFile } : null;
+  const jumpFields = { target: jump, file: sessionFile, groupId, chatId };
   switch (type) {
     case "task_done":
-      // 定时巡检/群聊回应这类例行任务每隔几分钟就完成一次，不进消息中心，否则一直刷屏；监控面板可见
-      if (d.autoDone === true) break;
-      mcPush({ key: `done:${taskId}:${at}`, kind: "done", title: "任务执行完成", body: note, taskId, action: "detail" });
+      // 定时巡检/群聊回应这类例行任务每隔几分钟就完成一次，默认不进消息中心；
+      // 仅当用户在「自主任务独立策略」里显式打开「例行完成」时才放一条
+      if (d.autoDone === true) {
+        if (d.auto && autoCfg.enabled !== false && autoCfg.events.done !== false)
+          mcPush({ key: `done:${taskId}:${at}`, kind: "done", title: "自主任务完成", body: note, taskId, auto: true, action: "detail", ...jumpFields });
+        break;
+      }
+      mcPush({ key: `done:${taskId}:${at}`, kind: "done", title: "任务执行完成", body: note, taskId, action: "detail", ...jumpFields });
       break;
     case "task_failed":
-      mcPush({ key: `failed:${taskId}:${at}`, kind: "failed", title: "任务执行失败", body: note, taskId, action: "detail" });
+      mcPush({ key: `failed:${taskId}:${at}`, kind: "failed", title: "任务执行失败", body: note, taskId, auto: !!d.auto, action: "detail", ...jumpFields });
       break;
     case "task_status":
       // 只有 review（待验收）才是真正需要人确认；blocked 已语义化为受阻/异常，走失败类
       if (d.status === "review")
-        mcPush({ key: `confirm:${taskId}:${d.status}`, kind: "confirm", title: "任务需要你确认", body: note, taskId, action: "detail" });
+        mcPush({ key: `confirm:${taskId}:${d.status}`, kind: "confirm", title: "任务需要你确认", body: note, taskId, auto: !!d.auto, action: "detail", ...jumpFields });
       else if (d.status === "blocked")
-        mcPush({ key: `failed:${taskId}:${d.status}`, kind: "failed", title: "任务受阻", body: note, taskId, action: "detail" });
+        mcPush({ key: `failed:${taskId}:${d.status}`, kind: "failed", title: "任务受阻", body: note, taskId, auto: !!d.auto, action: "detail", ...jumpFields });
       break;
     case "approval":
       if (d.approval?.status === "pending")
-        mcPush({ key: `approval:${d.approval.id}`, kind: "approval", title: "待你审批", body: d.approval.title || note, taskId, action: "detail" });
+        mcPush({ key: `approval:${d.approval.id}`, kind: "approval", title: "待你审批", body: d.approval.title || note, taskId, auto: !!d.auto, action: "detail", ...jumpFields });
       break;
     case "task_created":
       // 建任务太频繁，不进消息中心，监控面板可见
@@ -10379,6 +11875,45 @@ function applySessEmpWidth(px) {
   });
 })();
 
+// 左侧栏宽度可拖拽，偏好写入 localStorage（双击手柄恢复默认 246px）
+const SIDEBAR_W_KEY = "pi-admin-sidebar-width";
+const SIDEBAR_W_DEFAULT = 246;
+function applySidebarWidth(px) {
+  const w = Math.max(200, Math.min(420, Math.round(px)));
+  document.documentElement.style.setProperty("--sidebar-w", `${w}px`);
+  try { localStorage.setItem(SIDEBAR_W_KEY, String(w)); } catch {}
+}
+(function initSidebarResizer() {
+  const handle = $("#sidebarResizer");
+  const bar = $(".sidebar");
+  if (!handle || !bar) return;
+  try {
+    const saved = Number(localStorage.getItem(SIDEBAR_W_KEY));
+    if (saved >= 200 && saved <= 420) document.documentElement.style.setProperty("--sidebar-w", `${saved}px`);
+  } catch {}
+  handle.addEventListener("pointerdown", (e) => {
+    if (window.innerWidth <= 900) return; // 窄屏图标模式固定 64px，不参与拖拽
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = bar.getBoundingClientRect().width;
+    handle.classList.add("dragging");
+    document.body.classList.add("sidebar-resizing");
+    try { handle.setPointerCapture(e.pointerId); } catch {}
+    const move = (ev) => applySidebarWidth(startW + ev.clientX - startX);
+    const up = () => {
+      handle.classList.remove("dragging");
+      document.body.classList.remove("sidebar-resizing");
+      window.removeEventListener("pointermove", move);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up, { once: true });
+  });
+  handle.addEventListener("dblclick", () => {
+    document.documentElement.style.setProperty("--sidebar-w", `${SIDEBAR_W_DEFAULT}px`);
+    try { localStorage.removeItem(SIDEBAR_W_KEY); } catch {}
+  });
+})();
+
 $("#employeeSearch")?.addEventListener("input", renderEmployees);
 // Provider → 模型联动（P1 漏绑，选了 Provider 后模型下拉不会更新）
 $("#em-provider")?.addEventListener("change", onOrgProviderChange);
@@ -10410,6 +11945,7 @@ loadOverview()
     syncHibernateState(); // 恢复休眠状态 UI（刷新页面后仍正确显示）
     loadUIExtensions(); // 技能包 UI 扩展点，供会话消息按钮使用
     try { mcRefreshBadge(); } catch {}
+    try { mcRefreshMonitorBadge(); } catch {}
     try { bootstrapMemoryPending(); } catch {}
   })
   .catch((e) => toast(`连接失败：${e.message}`, "err"));

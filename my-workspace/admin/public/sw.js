@@ -1,6 +1,6 @@
 /* Pi Admin Service Worker：静态资源做离线兜底；HTML / API / SSE 永不缓存 */
 /* 缓存版本：改前端后务必升级，旧缓存会在 activate 时自动清掉 */
-const CACHE = "pi-admin-shell-v70";
+const CACHE = "pi-admin-shell-v121";
 /* 关键：不要把 "/" 或 "/index.html" 放进 SHELL。
    入口 HTML 一旦进缓存，PWA / 独立窗口就可能一直渲染旧页面，
    表现出来就是「改了前端却没生效」「头部控件全都不见了」。 */

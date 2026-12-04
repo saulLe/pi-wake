@@ -56,3 +56,10 @@ my-workspace/org/group-chats.json
 my-workspace/org/tasks.json.bak-*
 my-workspace/org/runs/
 my-workspace/org/workspaces/
+my-workspace/org/memory/
+my-workspace/org/summaries.json
+my-workspace/org/native-notify.json
+# 含明文数据库账号密码，绝不入库；用 data-sources.example.json 提供样例
+my-workspace/org/data-sources.json
+my-workspace/org/*.bak-*
+my-workspace/org/employees/*.bak-*

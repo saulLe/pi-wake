@@ -14,11 +14,11 @@
     "name": "研发部",
     "description": "方案设计与代码交付",
     "skills": [
-      "@研发工程",
-      "@产品创新",
-      "@通用工具",
-      "@Redmine流程",
-      "@测试质量"
+      "code-review",
+      "planning",
+      "bug-fix",
+      "git-worktree-branch",
+      "sde-debug"
     ],
     "workflows": [
       "QoderWake 工程研发",
@@ -30,8 +30,12 @@
     "name": "质量部",
     "description": "测试验证与评审",
     "skills": [
-      "@测试质量",
-      "@Redmine流程"
+      "testing-strategy",
+      "change-validation-planner",
+      "redmine-bug-resolve-status",
+      "redmine-parent-issue-link",
+      "redmine-ticket-submitter-tag",
+      "code-review"
     ]
   }
 ]

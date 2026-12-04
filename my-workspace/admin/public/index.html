@@ -68,6 +68,7 @@
   <symbol id="i-circle-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
   <symbol id="i-circle-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></symbol>
   <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M4 4h16l2 10v6H2v-6zM2 14h5l2 3h6l2-3h5"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></symbol>
   <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9zM19 17l.7 1.3L21 19l-1.3.7L19 21l-.7-1.3L17 19l1.3-.7z"/></symbol>
   <symbol id="i-bot" viewBox="0 0 24 24"><rect x="3.5" y="8" width="17" height="12" rx="3.5"/><path d="M12 8V4.5M9.5 4.5h5"/><circle cx="9" cy="13.5" r="1.1" fill="currentColor" stroke="none"/><circle cx="15" cy="13.5" r="1.1" fill="currentColor" stroke="none"/><path d="M9.5 17h5"/></symbol>
   <symbol id="i-command" viewBox="0 0 24 24"><path d="M18 8a3 3 0 1 0-3-3v14a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V5a3 3 0 1 0-3 3z"/></symbol>
@@ -88,51 +89,69 @@
         <svg viewBox="0 0 24 24" fill="none"><path d="M6 8h12M9 8v7c0 2-1 3-3 3M15 8v7c0 2 1 3 3 3"/></svg>
       </div>
       <div class="brand-text">
-        <div class="brand-name">Pi Admin <span class="brand-ver" id="brandVersion">v—</span></div>
+        <div class="brand-name">Pi Admin</div>
         <div class="brand-sub">本地管理中心</div>
       </div>
     </div>
 
-    <nav class="nav">
-      <div class="nav-section">
-        <div class="nav-label">工作区</div>
-        <button class="nav-item active" data-tab="overview"><svg class="icon"><use href="#i-grid"/></svg><span>概览</span></button>
-        <button class="nav-item" data-tab="resources"><svg class="icon"><use href="#i-plug"/></svg><span>资源管理</span></button>
-        <button class="nav-item" data-tab="skilllib"><svg class="icon"><use href="#i-wand"/></svg><span>技能库</span></button>
-        <button class="nav-item" data-tab="soptpl"><svg class="icon"><use href="#i-layers"/></svg><span>SOP 模板</span></button>
-        <button class="nav-item" data-tab="sessions"><svg class="icon"><use href="#i-clock"/></svg><span>会话中心</span></button>
-        <button class="nav-item" onclick="toggleButlerFloat()"><svg class="icon"><use href="#i-sparkle"/></svg><span>管家</span><kbd>B</kbd></button>
+    <nav class="nav" id="mainNav">
+      <div class="nav-section" data-group="workbench">
+        <button class="nav-section-head" type="button" aria-expanded="true"><span class="nav-label">工作台</span><svg class="icon nav-section-caret"><use href="#i-chevron"/></svg></button>
+        <div class="nav-section-body">
+          <button class="nav-item active" data-tab="overview"><svg class="icon"><use href="#i-grid"/></svg><span>概览</span></button>
+          <button class="nav-item" data-tab="sessions"><svg class="icon"><use href="#i-clock"/></svg><span>会话中心</span></button>
+          <button class="nav-item" data-tab="tasks"><svg class="icon"><use href="#i-list"/></svg><span>任务看板</span></button>
+          <button class="nav-item" data-tab="collab"><svg class="icon"><use href="#i-activity"/></svg><span>协作中心</span></button>
+          <button class="nav-item" onclick="toggleButlerFloat()"><svg class="icon"><use href="#i-sparkle"/></svg><span>管家</span><kbd data-shortcut-badge="butler">B</kbd></button>
+        </div>
       </div>
-      <div class="nav-section">
-        <div class="nav-label">虚拟公司</div>
-        <button class="nav-item" data-tab="org"><svg class="icon"><use href="#i-network"/></svg><span>组织概览</span></button>
-        <button class="nav-item" data-tab="employees"><svg class="icon"><use href="#i-users"/></svg><span>员工管理</span></button>
-        <button class="nav-item" data-tab="groups"><svg class="icon"><use href="#i-briefcase"/></svg><span>团队 Group</span></button>
-        <button class="nav-item" data-tab="tasks"><svg class="icon"><use href="#i-list"/></svg><span>任务看板</span></button>
-        <button class="nav-item" data-tab="collab"><svg class="icon"><use href="#i-activity"/></svg><span>协作中心</span></button>
-        <button class="nav-item" data-tab="autonomous"><svg class="icon"><use href="#i-zap"/></svg><span>自主工作</span></button>
-        <button class="nav-item" data-tab="knowledge"><svg class="icon"><use href="#i-database"/></svg><span>知识库</span></button>
-        <button class="nav-item" data-tab="datasources"><svg class="icon"><use href="#i-plug"/></svg><span>数据源管理</span></button>
-        <button class="nav-item" data-tab="memoryCenter"><svg class="icon"><use href="#i-sparkle"/></svg><span>记忆中心</span><span class="nav-badge hidden" id="memNavBadge">0</span></button>
+      <div class="nav-section" data-group="org">
+        <button class="nav-section-head" type="button" aria-expanded="true"><span class="nav-label">组织与人力</span><svg class="icon nav-section-caret"><use href="#i-chevron"/></svg></button>
+        <div class="nav-section-body">
+          <button class="nav-item" data-tab="org"><svg class="icon"><use href="#i-network"/></svg><span>组织概览</span></button>
+          <button class="nav-item" data-tab="employees"><svg class="icon"><use href="#i-users"/></svg><span>员工管理</span></button>
+          <button class="nav-item" data-tab="groups"><svg class="icon"><use href="#i-briefcase"/></svg><span>团队 Group</span></button>
+          <button class="nav-item" data-tab="autonomous"><svg class="icon"><use href="#i-zap"/></svg><span>自主工作</span></button>
+        </div>
       </div>
-      <div class="nav-section">
-        <div class="nav-label">配置</div>
-        <button class="nav-item" data-tab="settings"><svg class="icon"><use href="#i-sliders"/></svg><span>设置编辑</span></button>
-        <button class="nav-item" data-tab="models"><svg class="icon"><use href="#i-cpu"/></svg><span>模型与认证</span></button>
+      <div class="nav-section" data-group="assets">
+        <button class="nav-section-head" type="button" aria-expanded="true"><span class="nav-label">资产与能力</span><svg class="icon nav-section-caret"><use href="#i-chevron"/></svg></button>
+        <div class="nav-section-body">
+          <button class="nav-item" data-tab="resources"><svg class="icon"><use href="#i-plug"/></svg><span>资源管理</span></button>
+          <button class="nav-item" data-tab="skilllib"><svg class="icon"><use href="#i-wand"/></svg><span>技能库</span></button>
+          <button class="nav-item" data-tab="soptpl"><svg class="icon"><use href="#i-layers"/></svg><span>SOP 模板</span></button>
+          <button class="nav-item" data-tab="knowledge"><svg class="icon"><use href="#i-database"/></svg><span>知识库</span></button>
+          <button class="nav-item" data-tab="datasources"><svg class="icon"><use href="#i-plug"/></svg><span>数据源管理</span></button>
+          <button class="nav-item" data-tab="packages"><svg class="icon"><use href="#i-box"/></svg><span>插件包管理</span></button>
+          <button class="nav-item" data-tab="memoryCenter"><svg class="icon"><use href="#i-sparkle"/></svg><span>记忆中心</span><span class="nav-badge hidden" id="memNavBadge">0</span></button>
+        </div>
       </div>
-      <div class="nav-section">
-        <div class="nav-label">快捷操作</div>
-        <button class="nav-item" onclick="openCommandPalette()"><svg class="icon"><use href="#i-command"/></svg><span>命令面板</span><kbd>⌘K</kbd></button>
-        <button class="nav-item" data-focus-toggle onclick="toggleFocusMode()" title="只显示会话中心，最大化工作区（Alt+F）"><svg class="icon"><use href="#i-focus"/></svg><span class="focus-label">专注模式</span><kbd>⌥F</kbd></button>
-        <button class="nav-item" onclick="refreshAll()"><svg class="icon"><use href="#i-refresh"/></svg><span>刷新数据</span></button>
-        <button class="nav-item" id="hibernateNav" onclick="toggleHibernate()"><svg class="icon"><use href="#i-pause"/></svg><span class="hibernate-label">休眠服务</span></button>
-        <button class="nav-item" onclick="openRestartModal()"><svg class="icon"><use href="#i-restart"/></svg><span>重启服务</span></button>
+      <div class="nav-section" data-group="system">
+        <button class="nav-section-head" type="button" aria-expanded="false"><span class="nav-label">系统设置</span><svg class="icon nav-section-caret"><use href="#i-chevron"/></svg></button>
+        <div class="nav-section-body">
+          <button class="nav-item" data-tab="settings"><svg class="icon"><use href="#i-sliders"/></svg><span>设置编辑</span></button>
+          <button class="nav-item" data-tab="shortcuts"><svg class="icon"><use href="#i-command"/></svg><span>快捷键</span></button>
+          <button class="nav-item" data-tab="notifications"><svg class="icon"><use href="#i-bell"/></svg><span>通知设置</span></button>
+          <button class="nav-item" data-tab="models"><svg class="icon"><use href="#i-cpu"/></svg><span>模型与认证</span></button>
+        </div>
+      </div>
+      <div class="nav-section" data-group="quick">
+        <button class="nav-section-head" type="button" aria-expanded="false"><span class="nav-label">快捷操作</span><svg class="icon nav-section-caret"><use href="#i-chevron"/></svg></button>
+        <div class="nav-section-body">
+          <button class="nav-item" onclick="openCommandPalette()"><svg class="icon"><use href="#i-command"/></svg><span>命令面板</span><kbd data-shortcut-badge="command">⌘K</kbd></button>
+          <button class="nav-item" data-focus-toggle onclick="toggleFocusMode()" title="只显示会话中心，最大化工作区（Alt+F）"><svg class="icon"><use href="#i-focus"/></svg><span class="focus-label">专注模式</span><kbd data-shortcut-badge="focus">⌥F</kbd></button>
+          <button class="nav-item" onclick="refreshAll()"><svg class="icon"><use href="#i-refresh"/></svg><span>刷新数据</span></button>
+          <button class="nav-item" id="hibernateNav" onclick="toggleHibernate()"><svg class="icon"><use href="#i-pause"/></svg><span class="hibernate-label">休眠服务</span></button>
+          <button class="nav-item" onclick="openRestartModal()"><svg class="icon"><use href="#i-restart"/></svg><span>重启服务</span></button>
+        </div>
       </div>
     </nav>
 
     <div class="sidebar-foot">
       <div class="sidebar-meta"><svg class="icon"><use href="#i-shield"/></svg> 纯本地 · 无网络请求</div>
+      <div class="sidebar-version"><span class="brand-ver" id="brandVersion">v—</span></div>
     </div>
+    <div class="sidebar-resizer" id="sidebarResizer" title="拖拽调整宽度 · 双击恢复默认"></div>
   </aside>
 
   <!-- ===== 主区域 ===== -->
@@ -721,6 +740,61 @@
         <div class="ds-list" id="dsList"><div class="skeleton-line" style="margin:18px"></div></div>
       </section>
 
+      <!-- 插件包管理：Pi packages（extension / skill / prompt / theme） -->
+      <section class="view" id="view-packages">
+        <div class="view-head">
+          <div><h1>插件市场</h1><p>发现并安装 Pi 扩展、技能与工具包；已安装内容可在「已安装」页签统一管理。</p></div>
+          <div class="head-actions">
+            <button class="btn" onclick="loadPiPackages()"><svg class="icon"><use href="#i-refresh"/></svg>刷新</button>
+            <button class="btn" onclick="openPkgCustomInstall()"><svg class="icon"><use href="#i-plus"/></svg>自定义安装</button>
+          </div>
+        </div>
+
+        <div class="mkt-hero">
+          <div class="mkt-hero-copy">
+            <span class="mkt-eyebrow">PI PACKAGE CATALOG</span>
+            <h2>发现让 Pi 更强的插件</h2>
+            <p>精选官方目录中的高热度扩展、技能与工具包，点击卡片查看详情，一键安装到当前 Pi 环境。</p>
+            <div class="mkt-hero-stats">
+              <span><b id="mktCount">—</b> 精选包</span>
+              <span><b id="mktInstalledHeroCount">—</b> 已安装</span>
+              <a href="https://pi.dev/packages" target="_blank" rel="noopener">浏览官方目录 <svg class="icon"><use href="#i-external"/></svg></a>
+            </div>
+          </div>
+          <div class="mkt-hero-art" aria-hidden="true"><div class="mkt-orbit"></div><div class="mkt-tile t1">&lt;/&gt;</div><div class="mkt-tile t2">MCP</div><div class="mkt-tile t3">AI</div><div class="mkt-tile t4">✦</div></div>
+        </div>
+
+        <div class="mkt-tabs" id="mktTabs">
+          <button class="mkt-tab active" data-mkt-tab="discover" onclick="setMktTab('discover')">发现</button>
+          <button class="mkt-tab" data-mkt-tab="installed" onclick="setMktTab('installed')">已安装 <b id="mktInstalledCount">0</b></button>
+        </div>
+
+        <div id="mktDiscover">
+          <div class="mkt-toolbar">
+            <div class="mkt-search"><svg class="icon"><use href="#i-search"/></svg><input type="text" id="mktSearch" placeholder="搜索包名、作者或功能…" autocomplete="off" oninput="renderMarket()"></div>
+            <div class="mkt-sort"><label for="mktSort">排序</label><select id="mktSort" onchange="renderMarket()"><option value="hot">最受欢迎</option><option value="new">最近更新</option><option value="name">名称 A–Z</option></select></div>
+          </div>
+          <div class="mkt-cats" id="mktCats"></div>
+          <div class="mkt-grid" id="mktGrid"><div class="skeleton-line" style="margin:18px"></div></div>
+        </div>
+
+        <div id="mktInstalled" class="hidden">
+          <div class="panel mkt-manage-panel">
+            <div class="panel-head"><h2>已安装包</h2><div class="mkt-manage-actions"><span class="badge" id="piPkgCliState">检测中…</span><button class="btn btn-sm" onclick="piPkgUpdateAll()"><svg class="icon"><use href="#i-zap"/></svg>更新全部</button><button class="btn btn-sm" onclick="openPkgCustomInstall()"><svg class="icon"><use href="#i-plus"/></svg>自定义安装</button></div></div>
+            <div class="panel-body hidden" id="pkgCustomInstall">
+              <div class="pkg-install-row">
+                <input type="text" id="piPkgSource" maxlength="300" autocomplete="off" placeholder="npm:pi-web-access 或 git:github.com/owner/repo@v1" onkeydown="if(event.key==='Enter')piPkgInstall()">
+                <button class="btn primary" onclick="piPkgInstall()"><svg class="icon"><use href="#i-plus"/></svg>安装</button>
+              </div>
+              <div class="pkg-rec"><span>支持：</span><code>npm:</code><code>git:</code><code>https:</code><span>· 包源会做白名单校验，安装前请查看源码</span></div>
+              <div class="pkg-output hidden" id="piPkgOutput"></div>
+            </div>
+            <div class="panel-body no-pad"><div class="pkg-list" id="piPkgList"><div class="skeleton-line" style="margin:18px"></div></div></div>
+            <div class="pkg-banner pkg-banner-inline"><svg class="icon"><use href="#i-shield"/></svg><span>第三方包代码以本机权限运行，安装前请查看源码；本地目录包请在 Pi 中手动安装。安装或启停后，新建会话与任务才会加载。</span></div>
+          </div>
+        </div>
+      </section>
+
       <!-- 记忆中心：全局查看所有员工记忆 -->
       <section class="view" id="view-memoryCenter">
         <div class="view-head">
@@ -866,6 +940,164 @@
           <div><strong>注意</strong><p>保存前会自动备份原文件。<code>$schema</code> 字段可保留以获得编辑器补全，改完记得在 Pi 里 <code>/reload</code>。</p></div>
         </div>
       </section>
+
+      <!-- 快捷键设置 -->
+      <section class="view" id="view-shortcuts">
+        <div class="view-head">
+          <div><h1>快捷键</h1><p>为每个菜单页和全局操作配置快捷跳转。点击键位按钮后按下新组合键即可录入，未设置的项显示「未设置」，Esc 为系统保留键不可修改。</p></div>
+        </div>
+        <div class="panel retention-card">
+          <div class="panel-head">
+            <h2><svg class="icon"><use href="#i-command"/></svg> 键盘快捷键</h2>
+            <div class="head-actions">
+              <button class="btn ghost btn-sm" onclick="resetShortcuts()"><svg class="icon"><use href="#i-refresh"/></svg>恢复默认</button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="shortcut-list" id="shortcutList"></div>
+            <p class="form-hint">录入时直接按下组合键（如 <kbd>⌘</kbd>+<kbd>K</kbd>、<kbd>⌥</kbd>+<kbd>F</kbd>），单字母键在输入框内不会触发。设了快捷键的菜单会在侧栏显示角标；配置保存在本浏览器，不影响服务端；重复键位会被拒绝。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 通知设置 -->
+      <section class="view" id="view-notifications">
+        <div class="view-head notif-view-head">
+          <div><h1>通知设置</h1><p>任务在后台跑完时主动提醒你。推荐用「系统通知」——服务端直发 macOS 通知中心，不依赖浏览器或窗口是否打开。</p></div>
+          <div class="notif-head-status">
+            <span class="notif-chip" id="nativeStatusChip">系统通知 · 检测中</span>
+            <span class="notif-chip" id="autoStatusChip">自主任务 · 独立策略</span>
+            <span class="notif-chip" id="browserStatusChip">浏览器 · 检测中</span>
+          </div>
+        </div>
+        <div class="notif-grid">
+          <div class="notif-col">
+            <div class="panel retention-card notif-card">
+              <div class="panel-head">
+                <h2><svg class="icon"><use href="#i-bell"/></svg> 系统通知</h2>
+                <div class="head-actions"><span class="channel-hint" id="nativeNotifyHint">检测中…</span></div>
+              </div>
+              <div class="panel-body">
+                <div class="notif-row">
+                  <label class="pkg-config-toggle"><input type="checkbox" id="nativeEnabled" onchange="nativeCfgChange()"><span></span></label>
+                  <div class="shortcut-info"><strong>启用系统通知</strong><span>服务端直发；点击通知可直达对应会话，窗口关闭也能收到</span></div>
+                  <button class="btn ghost btn-sm" onclick="nativeNotifyTest(false)" title="发送一条带 Pi Admin 图标的系统通知"><svg class="icon"><use href="#i-play"/></svg>测试系统通知</button>
+                </div>
+                <div class="notif-row">
+                  <label class="pkg-config-toggle"><input type="checkbox" id="nativeSound" onchange="nativeCfgChange()"><span></span></label>
+                  <div class="shortcut-info"><strong>播放提示音</strong><span>通知同时播放系统提示音（Ping）</span></div>
+                </div>
+              </div>
+            </div>
+            <div class="panel retention-card notif-card">
+              <div class="panel-head">
+                <h2><svg class="icon"><use href="#i-inbox"/></svg> 浏览器通知</h2>
+                <div class="head-actions"><span class="channel-hint" id="notifPermHint">检测中…</span></div>
+              </div>
+              <div class="panel-body">
+                <div class="notif-row">
+                  <label class="pkg-config-toggle"><input type="checkbox" id="notifEnabled" onchange="notifConfigChange()"><span></span></label>
+                  <div class="shortcut-info"><strong>启用桌面通知</strong><span>由网页发出，Pi Admin.app 内无法授权，建议仅在普通浏览器使用</span></div>
+                  <button class="btn ghost btn-sm" id="notifPermBtn" onclick="notifPermAction()">授权通知</button>
+                </div>
+                <div class="notif-row">
+                  <label class="pkg-config-toggle"><input type="checkbox" id="notifSound" onchange="notifConfigChange()"><span></span></label>
+                  <div class="shortcut-info"><strong>播放提示音</strong><span>通知同时播放一段短提示音</span></div>
+                  <button class="btn ghost btn-sm" onclick="notifTest()" title="发送一条浏览器通知（需先授权）"><svg class="icon"><use href="#i-play"/></svg>测试浏览器通知</button>
+                </div>
+              </div>
+            </div>
+            <div class="panel retention-card notif-card">
+              <div class="panel-head">
+                <h2><svg class="icon"><use href="#i-clock"/></svg> 提醒时机</h2>
+                <div class="head-actions"><span class="channel-hint" id="notifWhenHint">未单独设置的事件跟随这里</span></div>
+              </div>
+              <div class="panel-body">
+                <div class="notif-row">
+                  <div class="shortcut-info"><strong>何时提醒</strong><span>控制页面在前台时是否也弹通知</span></div>
+                  <select id="notifWhen" onchange="notifConfigChange()" class="notif-select">
+                    <option value="background">仅页面在后台时</option>
+                    <option value="always">总是提醒</option>
+                  </select>
+                </div>
+                <p class="form-hint notif-timing-hint">这是全局默认值：选「仅页面在后台时」，页面被看到就不弹，切走或关闭窗口后才弹。右侧每个事件都能单独设「时机」；设为「跟随全局」就按这里走，不设置也是跟随全局。</p>
+              </div>
+            </div>
+          </div>
+          <div class="notif-col">
+            <div class="panel retention-card notif-card">
+              <div class="panel-head"><h2><svg class="icon"><use href="#i-list"/></svg> 常规事件提醒</h2>
+                <div class="head-actions"><span class="channel-hint">两种通知共用 · 自主任务走下方独立策略</span></div>
+              </div>
+              <div class="panel-body">
+                <p class="form-hint notif-common-hint">开关与「时机」对系统通知、浏览器通知同时生效；标注「仅浏览器」的事件只影响浏览器通知。</p>
+                <div id="commonEventList" class="notif-event-list"></div>
+              </div>
+            </div>
+            <div class="panel retention-card notif-card">
+              <div class="panel-head">
+                <h2><svg class="icon"><use href="#i-zap"/></svg> 自主任务独立策略</h2>
+                <div class="head-actions"><span class="channel-hint" id="autoPolicyHint">完成静音 · 异常提醒</span></div>
+              </div>
+              <div class="panel-body">
+                <div class="notif-row">
+                  <label class="pkg-config-toggle"><input type="checkbox" id="autoSeparateEnabled" checked onchange="autoCfgChange()"><span></span></label>
+                  <div class="shortcut-info"><strong>自主任务使用独立规则</strong><span>定时巡检、群聊回应、SOP 例行运行按下面规则提醒；关闭后回到常规事件规则</span></div>
+                </div>
+                <div class="notif-section-label">自主事件</div>
+                <div id="autoEventList" class="notif-event-list"></div>
+                <div class="notif-auto-actions">
+                  <button class="btn ghost btn-sm" onclick="nativeNotifyTest(true)"><svg class="icon"><use href="#i-play"/></svg>测试自主通知</button>
+                </div>
+                <p class="form-hint">默认只提醒失败、待确认和待审批，例行完成不弹。自主事件的「时机」也支持单独设置；不设置则跟随左侧全局时机。配置同时作用于系统通知与浏览器通知，改完立即生效。</p>
+              </div>
+            </div>
+            <div class="notice small notif-notice">
+              <span class="notice-icon"><svg class="icon"><use href="#i-info"/></svg></span>
+              <div><strong>说明</strong><p><b>系统通知</b>由服务端直发到 macOS 通知中心，只要 Pi 服务在运行就能收到，浏览器和 app 窗口关掉也不影响；图标使用 Pi Admin 图标（由项目内的 Swift 通知助手发出），服务端每次发通知时读取配置，改动即时生效；「提醒时机」是全局默认值，可为每个事件单独设置「总是提醒 / 仅后台」，不设置就跟随全局。<b>浏览器通知</b>由网页发出，Pi Admin.app 是内嵌网页的壳、没有地址栏，无法在那里授权，建议只在普通浏览器里用；配置只存本浏览器。电脑休眠时两种都收不到。<b>点击跳转</b>：带会话标记的系统通知会在 30 分钟内保留点击回调，点一下就唤起 Pi Admin 并打开对应会话（app 没开也会先启动再跳）。</p></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 通知授权指引 -->
+      <div id="notifGuideModal" class="modal hidden" role="dialog" aria-label="开启桌面通知">
+        <div class="modal-backdrop" onclick="closeNotifGuide()"></div>
+        <div class="modal-card" style="max-width:560px">
+          <div class="modal-head">
+            <span class="modal-head-icon"><svg class="icon"><use href="#i-bell"/></svg></span>
+            <div><h2>开启桌面通知</h2><p>浏览器之前拒绝了通知权限，需要你手动改一次</p></div>
+            <button class="icon-btn" onclick="closeNotifGuide()" title="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+          </div>
+          <div class="modal-body notif-guide-body">
+            <div class="notif-guide-lead">出于安全限制，浏览器不允许网页重新弹出授权框。请在浏览器里把本站的通知权限改为「允许」，然后回来点「重新检测」。</div>
+            <div class="ng-browser">
+              <div class="ng-browser-title"><svg class="icon"><use href="#i-shield"/></svg> Chrome / Edge</div>
+              <ol class="ng-steps">
+                <li>点击地址栏<strong>最左侧的图标</strong>（本机站点通常显示为「不安全」或 ⓘ）</li>
+                <li>在弹出的面板里找到 <strong>通知</strong></li>
+                <li>从「阻止」改为 <strong>「允许」</strong></li>
+              </ol>
+            </div>
+            <div class="ng-browser">
+              <div class="ng-browser-title"><svg class="icon"><use href="#i-command"/></svg> Safari</div>
+              <ol class="ng-steps">
+                <li>菜单栏 <strong>Safari → 设置 → 网站</strong></li>
+                <li>左侧选 <strong>通知</strong>，在列表里找到 <code>127.0.0.1:8787</code></li>
+                <li>右侧下拉改为 <strong>「允许」</strong></li>
+              </ol>
+            </div>
+            <div class="ng-tip"><svg class="icon"><use href="#i-info"/></svg> 改完不用重启服务，回到这里点下面的按钮即可。</div>
+          </div>
+          <div class="modal-foot">
+            <span class="modal-foot-hint"><svg class="icon"><use href="#i-shield"/></svg> 只改浏览器权限，不涉及 Pi 配置</span>
+            <div style="display:flex;gap:8px">
+              <button class="btn ghost" onclick="closeNotifGuide()">稍后</button>
+              <button class="btn primary" onclick="notifRecheckPermission()"><svg class="icon"><use href="#i-refresh"/></svg>重新检测</button>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <!-- 会话中心 -->
       <section class="view" id="view-sessions">
@@ -1967,7 +2199,7 @@
   </header>
   <div class="mc-tabs">
     <button class="mc-tab active" data-mctab="messages" onclick="mcSwitchTab('messages')">消息 <span id="mcTabMsgCount" class="mc-tab-count hidden">0</span></button>
-    <button class="mc-tab" data-mctab="monitor" onclick="mcSwitchTab('monitor')">任务监控</button>
+    <button class="mc-tab" data-mctab="monitor" onclick="mcSwitchTab('monitor')">任务监控 <span id="mcTabMonitorCount" class="mc-tab-count hidden">0</span></button>
   </div>
   <div id="mcBody" class="mc-body"></div>
   <footer class="mc-foot">
@@ -2039,6 +2271,46 @@
   </div>
 </div>
 
+<!-- ===== 插件市场：详情弹窗 ===== -->
+<div id="pkgDetailModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-backdrop" onclick="closePkgDetail()"></div>
+  <div class="modal-card">
+    <div class="modal-head">
+      <span class="modal-head-icon" id="pkgDetailIcon"></span>
+      <div><h2 id="pkgDetailName"></h2><p id="pkgDetailSub"></p></div>
+      <button class="icon-btn" onclick="closePkgDetail()" title="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body" id="pkgDetailBody"></div>
+    <div class="modal-foot">
+      <span class="modal-foot-hint" id="pkgDetailHint"></span>
+      <div class="confirm-actions">
+        <button class="btn" onclick="closePkgDetail()">关闭</button>
+        <button class="btn primary" id="pkgDetailInstallBtn" onclick="pkgDetailInstall()"><svg class="icon"><use href="#i-plus"/></svg><span>安装</span></button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 插件配置弹窗：只展示插件白名单里声明的字段 ===== -->
+<div id="pkgConfigModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-backdrop" onclick="closePkgConfig()"></div>
+  <div class="modal-card">
+    <div class="modal-head">
+      <span class="modal-head-icon"><svg class="icon"><use href="#i-sliders"/></svg></span>
+      <div><h2 id="pkgConfigTitle">插件设置</h2><p id="pkgConfigSub"></p></div>
+      <button class="icon-btn" onclick="closePkgConfig()" title="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body" id="pkgConfigBody"><div class="skeleton-line" style="margin:18px"></div></div>
+    <div class="modal-foot">
+      <span class="modal-foot-hint"><svg class="icon"><use href="#i-shield"/></svg>保存后新会话生效</span>
+      <div class="confirm-actions">
+        <button class="btn" onclick="closePkgConfig()">取消</button>
+        <button class="btn primary" id="pkgConfigSave" onclick="savePkgConfig()">保存设置</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- ===== @ 提及员工浮层：输入 @ 弹出，跟随输入框定位 ===== -->
 <div id="mentionPopup" class="mention-popup hidden" role="listbox" aria-label="选择要提及的员工"></div>
 <div id="refPopup" class="mention-popup hidden" role="listbox" aria-label="选择要引用的会话"></div>
@@ -2074,7 +2346,7 @@
 // 前端版本戳：与 sw.js 的 CACHE 版本保持一致。
 // 检测到旧版本残留时，自动清掉旧 SW 与旧缓存并重载一次，避免 PWA 窗口卡在旧前端。
 (function () {
-  var FRONT_VER = "v70";
+  var FRONT_VER = "v121";
   var KEY = "pi-admin-front-ver";
   try {
     if (localStorage.getItem(KEY) === FRONT_VER) return;
