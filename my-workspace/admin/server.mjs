@@ -21,6 +21,8 @@ import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, rea
 import { join, resolve, relative, dirname, basename, extname, isAbsolute } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { createDbGateway } from "./db-gateway.mjs";
+import { fetchRemoteModels } from "./remote-models.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(__dirname, "public");
@@ -96,6 +98,70 @@ const ORG_GROUP_CHATS_FILE = join(ORG_DIR, "group-chats.json");
 const ORG_EMPLOYEE_USAGE_FILE = join(ORG_DIR, "employee-usage.json");
 // UI 扩展点清单：技能包/插件可向会话消息贡献按钮（纯声明式配置，手动编辑）
 const ORG_UI_EXTENSIONS_FILE = join(ORG_DIR, "ui-extensions.json");
+// 数据库网关：数据源配置 / 审核 / 查询审计 / MCP 工具（凭据只留服务端）
+const DB_MCP_SERVER = join(__dirname, "db-mcp-server.mjs");
+/** SQL 事件补上可读身份与会话定位：chat:<短id> / task:<id> → 员工名 + 会话文件 */
+function enrichSqlEvent(evt) {
+  const actor = String(evt.actor || "");
+  let file = "";
+  let sessions = null;
+  if (actor.startsWith("chat:") || actor.startsWith("task:")) {
+    sessions = collectSessions();
+    if (actor.startsWith("chat:")) {
+      const sid = actor.slice(5);
+      const s = sessions.find((x) => basename(String(x.file || "")).replace(/\.jsonl$/i, "").endsWith(sid));
+      file = s?.file || "";
+    } else {
+      const taskId = actor.slice(5);
+      const run = [...runningTasks.values()].find((r) => r.taskId === taskId);
+      file = run?.sessionFile || "";
+      if (!file) file = listOrgTasks().find((t) => t.id === taskId)?.sessionFile || "";
+    }
+  }
+  if (!file) return { ...evt, employeeName: actor === "admin" || !actor ? "管理员" : "" };
+  const s = (sessions || collectSessions()).find((x) => x.file === file) || null;
+  const empId = s?.employeeId || sessionEmployeeId(file) || "";
+  return {
+    ...evt, sessionFile: file, sessionName: s?.name || basename(file, ".jsonl"),
+    employeeId: empId,
+    employeeName: empId ? employeeNameSafe(empId) : (actor.startsWith("chat:") ? "我的会话" : "员工任务"),
+  };
+}
+const dbGateway = createDbGateway({
+  orgDir: ORG_DIR, adminDir: __dirname,
+  // SQL 监控：四阶段事件广播到组织级 SSE；非法 SQL 另落盘消息总线便于回放
+  onSqlEvent: (rawEvt) => {
+    const evt = enrichSqlEvent(rawEvt);
+    try { orgBroadcast("sql_event", evt); } catch {}
+    if ((evt.phase === "rejected" || evt.phase === "failed") && evt.notify !== false) {
+      try {
+        appendOrgMessage({
+          id: genId("msg"), channel: "org-events", from: "system", to: "",
+          type: "sql_alert", body: `${evt.employeeName || evt.actor || "管理员"} 在「${evt.dataSourceName}」执行非法 SQL 已被拦截：${evt.sql || ""}${evt.error ? `｜${evt.error}` : ""}`.slice(0, 1200),
+          ref: evt.sqlId || "", createdAt: evt.at || now(), sqlId: evt.sqlId, actor: evt.actor,
+          employeeName: evt.employeeName, sessionFile: evt.sessionFile || "",
+          dataSourceName: evt.dataSourceName, env: evt.env, sql: evt.sql, error: evt.error,
+        });
+      } catch {}
+    }
+  },
+});
+// 数据库驱动：npm 装到 Pi 根目录（db-gateway 从 admin 动态 import 时会向上查 node_modules）
+const PI_ROOT = resolve(__dirname, "../..");
+const DB_DRIVERS = [
+  { name: "mysql2", pkg: "mysql2", label: "MySQL", check: "mysql2/package.json" },
+  { name: "pg", pkg: "pg", label: "PostgreSQL", check: "pg/package.json" },
+];
+// 安装任务状态（内存态）：同一时刻只允许一个安装任务
+let dbDriverInstall = { running: false, startedAt: "", finishedAt: "", ok: false, log: "", error: "" };
+
+function detectDbDrivers() {
+  return DB_DRIVERS.map((d) => {
+    let installed = false;
+    try { installed = existsSync(join(PI_ROOT, "node_modules", d.check)); } catch {}
+    return { name: d.name, label: d.label, pkg: d.pkg, installed };
+  });
+}
 
 const DEFAULT_DEPARTMENTS = [
   { id: "leadership", name: "管理部", description: "目标拆解与汇总汇报" },
@@ -870,16 +936,20 @@ function readTaskSettings() {
   return { timeoutMinutes, source: Number.isFinite(envMin) && envMin > 0 ? "env" : Number.isFinite(fileMin) && fileMin > 0 ? "file" : "default" };
 }
 
-const RETENTION_DEFAULTS = { enabled: false, days: 30, minKeep: 3 };
+const RETENTION_DEFAULTS = { enabled: false, days: 30, minKeep: 3, autoEnabled: false, autoDays: 7 };
 
 function readRetentionConfig() {
   const c = readJsonSafe(SESSION_RETENTION_FILE, {});
   const days = Number(c.days);
   const minKeep = Number(c.minKeep);
+  const autoDays = Number(c.autoDays);
   return {
     enabled: c.enabled === true,
     days: Number.isFinite(days) && days > 0 ? days : RETENTION_DEFAULTS.days,
     minKeep: Number.isInteger(minKeep) && minKeep >= 0 ? minKeep : RETENTION_DEFAULTS.minKeep,
+    // 自主任务会话独立保留期：默认关闭（沿用全局天数），开启后用 autoDays
+    autoEnabled: c.autoEnabled === true,
+    autoDays: Number.isFinite(autoDays) && autoDays > 0 ? autoDays : RETENTION_DEFAULTS.autoDays,
     lastRunAt: c.lastRunAt || null,
     lastDeleted: Number(c.lastDeleted) || 0,
     lastFreedBytes: Number(c.lastFreedBytes) || 0,
@@ -906,8 +976,11 @@ function protectedSessionFiles() {
  * 比解析jsonl首行时间戳更可靠（时间戳可能因时钟偏差或手工编辑失真）。
  */
 function scanRetentionCandidates(cfg = readRetentionConfig()) {
-  const cutoff = Date.now() - cfg.days * 24 * 60 * 60 * 1000;
+  const nowMs = Date.now();
+  const cutoff = nowMs - cfg.days * 24 * 60 * 60 * 1000;
+  const autoCutoff = nowMs - cfg.autoDays * 24 * 60 * 60 * 1000;
   const protectedSet = protectedSessionFiles();
+  const autoFiles = cfg.autoEnabled ? autoTaskSessionFiles() : new Set();
   const all = [];
   if (existsSync(SESSION_DIR)) {
     try {
@@ -919,7 +992,8 @@ function scanRetentionCandidates(cfg = readRetentionConfig()) {
           const p = join(dir, f);
           try {
             const st = statSync(p);
-            all.push({ file: p, mtimeMs: st.mtimeMs, bytes: st.size, protected: protectedSet.has(resolve(p)) });
+            const rp = resolve(p);
+            all.push({ file: p, mtimeMs: st.mtimeMs, bytes: st.size, protected: protectedSet.has(rp), isAuto: autoFiles.has(rp) });
           } catch {}
         }
       }
@@ -929,7 +1003,9 @@ function scanRetentionCandidates(cfg = readRetentionConfig()) {
   // 最近 minKeep 条无论是否过期都保留，避免一次把会话清空
   const keep = new Set(all.slice(0, cfg.minKeep).map((x) => x.file));
   for (const x of all) {
-    x.expired = !x.protected && !keep.has(x.file) && x.mtimeMs < cutoff;
+    // 自主任务会话用独立截止线；其余用全局天数
+    const thisCutoff = x.isAuto ? autoCutoff : cutoff;
+    x.expired = !x.protected && !keep.has(x.file) && x.mtimeMs < thisCutoff;
     x.reason = x.protected ? "受保护" : keep.has(x.file) ? "最少保留" : x.expired ? "过期" : "保留中";
   }
   return all;
@@ -1063,6 +1139,10 @@ function collectSessions() {
           const empId = (header.cwd || "").match(/org[\\/]workspaces[\\/](emp-[a-z0-9]+)/)?.[1]
             || d.name.match(/org-workspaces-(emp-[a-z0-9]+)/)?.[1] || null;
           const linkedTask = tasksBySession.get(resolve(p)) || null;
+          // 群 SOP 阶段派活会话的群归属：优先会话头标记；老会话没有标记时，
+          // 从关联任务的 source=sop + groupId 反查补齐，确保归到协作群而非员工个人对话
+          const sopGroupId = linkedTask?.source === "sop" && linkedTask?.groupId
+            ? String(linkedTask.groupId) : "";
           // 会话级实时运行状态：只要该会话此刻在跑 Pi（普通对话/任务会话都算），
           // 就优先显示"执行中"，覆盖任务卡终态——例如任务已 done 但用户又在该会话追问。
           const chatRunning = !!chatSessions.get(resolve(p))?.running;
@@ -1075,8 +1155,8 @@ function collectSessions() {
             id: header.id || f.replace(/\.jsonl$/, ""),
             cwd: header.cwd || "",
             employeeId: empId,
-            // 群归属：管理端新建会话时写入 header，Pi 会忽略这个字段
-            groupId: String(header.adminGroupId || ""),
+            // 群归属：管理端新建会话时写入 header；SOP 阶段会话从关联任务反查补齐
+            groupId: String(header.adminGroupId || sopGroupId || ""),
             // 只认触发器任务反查：老会话里先前写入的 origin=auto 不可信
             // （Redmine 派发的工单会话曾被统一标成 auto），这里按当前规则重新归类
             origin: autoFiles.has(resolve(p)) ? "auto" : "chat",
@@ -2286,7 +2366,8 @@ function resolveEmployeeModel({ employeeId = "", groupId = "", chatId = "" } = {
     const g = listOrgGroups().find((x) => x.id === groupId) || {};
     add("group", `团队 · ${g.name || groupId}`, normalizeModelOverrides(g.modelOverrides)[employeeId] || "");
   }
-  if (groupId && chatId && chatId !== MAIN_CHAT_ID) {
+  // 会话层：主会话（main）也是一条真实群聊会话，它的覆盖同样要生效，不能跳过
+  if (groupId && chatId) {
     const c = listGroupChats().find((x) => x.groupId === groupId && x.id === chatId) || {};
     add("chat", `会话 · ${c.name || chatId}`, normalizeModelOverrides(c.modelOverrides)[employeeId] || "");
   }
@@ -2501,6 +2582,11 @@ function buildEmployeeSystemPrompt(employee) {
     ``,
     `# 可用技能（含部门继承）`,
     skillsPromptBlock(employee),
+    ``,
+    `# 数据查询`,
+    `- 如需查询业务数据，用 mcp__pi-db__db_list_sources 查看可用数据源，再用 mcp__pi-db__db_query 执行单条只读 SQL。`,
+    `- 查询走管理端网关：只读、已审核数据源、有审计；禁止在 shell/脚本里用 mysql、psql、clickhouse-client 或数据库驱动直连，也不要寻找或输出连接串、密码。`,
+    `- 结论里注明数据来源与行数。`,
     ``,
     `# 权限边界（必须遵守）`,
     `- 文件系统：${perm.filesystem || "read-only"}`,
@@ -2740,6 +2826,12 @@ function getChatSession(file, envOverrides = {}) {
     if (/^CODEBUDDY_|^BROKER|^WORKBUDDY_|^SANDBOX|^TOYBOX|SHIM|SAFE_DELETE|NODE_OPTIONS|BASH_ENV|ELECTRON_RUN_AS_NODE|DYLD_|^HTTPS?_PROXY$|^ALL_PROXY$/i.test(k)) delete childEnv[k];
   }
   childEnv.PI_CODING_AGENT_DIR = RUNTIME_AGENT_DIR;
+  // 数据库网关审计身份：普通聊天会话也允许查库，但身份绑定当前会话文件，
+  // 审计里显示 chat:<会话短 id>；派活时仍由 envOverrides 的 task token 覆盖。
+  if (!childEnv.PI_ADMIN_DB_ACTOR) {
+    const sid = basename(file).replace(/\.jsonl$/i, "").slice(-12);
+    childEnv.PI_ADMIN_DB_ACTOR = `chat:${sid || "session"}`;
+  }
   // 任务级模型提示：Pi 子进程通过 bash 跑 redmine-scan.sh → dispatch.py 时继承这些变量，
   // 让派发出的新任务沿用自主工作配置的「派生会话模型」。
   for (const [k, v] of Object.entries(envOverrides)) if (v) childEnv[k] = String(v);
@@ -2963,10 +3055,18 @@ function executeTask(taskId) {
   // 只有触发器直接发起的那次执行算「自动任务」；它派出去处理具体事情（Redmine 工单等）
   // 的会话归「对话任务」，否则定时任务一扫就把工单会话刷满自动任务栏。
   const isTriggerRun = !!(task.triggerId || task.source === "trigger");
-  const session = createSessionFile({ cwd: ws.dir, name: `任务 · ${task.title}`, origin: isTriggerRun ? "auto" : "chat" });
+  // 群 SOP 派活属于群流程的执行记录：写入群归属，会话中心归到协作群，不再算员工个人对话
+  const sopGroupId = task.source === "sop" ? String(task.groupId || "") : "";
+  const session = createSessionFile({ cwd: ws.dir, name: `任务 · ${task.title}`, origin: isTriggerRun ? "auto" : "chat", groupId: sopGroupId });
+  // 数据库网关：每个任务独立令牌 + 独立会话，令牌随 Pi 子进程 env 传给 MCP 工具。
+  // 派发任务用任务令牌审计为 task:<id>；普通聊天会话无令牌，按会话短 id 审计为 chat:<id>。
+  const dbTimeoutMs = readTaskSettings().timeoutMinutes * 60 * 1000;
+  const dbToken = dbGateway.issueTaskToken(taskId, dbTimeoutMs + 60000);
+  try { dbGateway.ensureMcpConfig(DB_MCP_SERVER, PORT); } catch (e) { console.error("[db-gateway] MCP 配置写入失败:", e.message); }
   const ctx = getChatSession(session.file, {
     PI_ADMIN_MODEL: task.model || "",
     PI_ADMIN_DISPATCH_MODEL: task.dispatchModel || task.model || "",
+    PI_ADMIN_DB_TOKEN: dbToken,
   });
   const run = {
     id: genId("run"), taskId, employeeId: emp.id, sessionFile: session.file,
@@ -3061,7 +3161,13 @@ function executeTask(taskId) {
   // 若该任务指定了模型，先通过 RPC 切到目标模型，再发送 prompt，确保整轮执行用指定模型。
   // set_model 是异步的：等它返回（或 3 秒兜底）再发 prompt，避免模型尚未切换就开始执行。
   // # 引用会话：只在发给模型的 prompt 前加历史参考，不改任务描述与群消息内容
-  const finalPrompt = task.referenceContext ? `${task.referenceContext}任务指令：\n${prompt}` : prompt;
+  let finalPrompt = task.referenceContext ? `${task.referenceContext}任务指令：\n${prompt}` : prompt;
+  // 注入数据库网关用法：只给数据源 ID（不含连接信息），并明确禁止自行直连数据库。
+  const dbSources = dbGateway.promptSources();
+  if (dbSources.length) {
+    const list = dbSources.map((s) => `- ${s.id} · ${s.name} · ${s.env}${s.whitelistTables?.length ? ` · 仅可查表：${s.whitelistTables.join(", ")}` : ""}${s.autoAllow ? " · 已放行" : ""}`).join("\n");
+    finalPrompt += `\n\n【数据库查询边界】如需查业务数据，只能通过 MCP 工具 mcp__pi-db__db_query / db_list_sources 走管理端网关；严禁在 shell / 脚本里用 mysql、psql、clickhouse-client 或任何数据库驱动直连，也不要寻找或输出连接串、密码、环境变量中的凭据。可用数据源（仅已审核）：\n${list}\n查询须单条只读 SQL；用完在结论里注明数据来源与行数。`;
+  }
   const sendPrompt = () => ctx.rpcSend({ type: "prompt", message: finalPrompt });
   const modelSpec = String(task.model || "");
   if (modelSpec.includes("|")) {
@@ -3503,6 +3609,37 @@ function persistSopRun(run) {
   saveSopRuns(runs);
   return run;
 }
+
+// ---------- P2：SOP 执行轨迹（可追溯） ----------
+// trace 跟随 run 落盘，不依赖群消息（会话清理会删消息）。老 run 没有 trace 时前端按空数组兜底。
+const SOP_TRACE_MAX = 300; // 单条流程最多保留的事件数，防止长流程无限膨胀
+function stepDurationMs(step) {
+  if (!step?.startedAt || !step?.finishedAt) return 0;
+  const d = Date.parse(step.finishedAt) - Date.parse(step.startedAt);
+  return Number.isFinite(d) && d >= 0 ? d : 0;
+}
+/** 追加一条执行轨迹事件（自动截断条数与文本长度） */
+function appendSopTrace(run, event, detail = "", extra = {}) {
+  if (!run) return run;
+  if (!Array.isArray(run.trace)) run.trace = [];
+  run.trace.push({
+    at: now(), event: String(event).slice(0, 32),
+    stepId: extra.stepId || "", stepName: extra.stepName || "",
+    actor: extra.actor || "", model: extra.model || "",
+    durationMs: Number(extra.durationMs) || 0,
+    detail: String(detail || "").slice(0, 500),
+  });
+  if (run.trace.length > SOP_TRACE_MAX) run.trace = run.trace.slice(-SOP_TRACE_MAX);
+  return run;
+}
+/** 从任务上取出本次实际使用的模型标识（withResolvedModel 已算好） */
+function taskModelLabel(task) {
+  if (!task) return "";
+  const spec = String(task.model || "");
+  if (!spec) return "";
+  const src = task.modelSource ? `（${task.modelSource}）` : "";
+  return `${spec}${src}`;
+}
 /** 汇总全流程结论，供完成事件与历史回看 */
 function buildSopSummary(run) {
   return run.steps.map((s, i) => {
@@ -3511,7 +3648,243 @@ function buildSopSummary(run) {
   }).join("\n");
 }
 
+/**
+ * 收集 SOP 产物：从各阶段 result 文本中提取被提及的工作区文件（.md/.txt/.csv/.json/.py 等），
+ * 只保留真实存在的文件，按绝对路径去重。SOP 员工把文件写在 org/workspaces/<emp>/ 下，
+ * result 里常见两种写法：完整相对路径 org/workspaces/emp-xxx/specs/x.md，或简写 specs/x.md。
+ * 同时补扫各 assignee 的 workspaces 根目录（排除 .pi 等元数据），兜底 result 里没写出路径的情况。
+ */
+function collectSopArtifacts(run) {
+  if (!run?.steps?.length) return [];
+  const out = [];
+  const seen = new Set();
+  const FILE_EXT = /\.(md|txt|csv|json|jsonl|log|py|js|ts|sh|yaml|yml|html|css)$/i;
+  const pushFile = (abs, step) => {
+    try {
+      if (!abs || !existsSync(abs) || !statSync(abs).isFile()) return;
+      const real = realpathSync(abs);
+      if (!safePath(real) || !real.startsWith(WORKSPACE + "/")) return; // 只允许工作区内文件
+      if (seen.has(real)) return;
+      seen.add(real);
+      const st = statSync(real);
+      out.push({
+        path: relative(WORKSPACE, real).split("\\").join("/"),
+        name: basename(real),
+        size: st.size,
+        mtime: st.mtimeMs,
+        step: step?.name || "",
+        assignee: step?.assignee || "",
+      });
+    } catch {}
+  };
+  // 1) 从 result 文本提取路径（含反引号内写法）
+  const pathRe = /((?:org\/workspaces\/)?(?:emp-[\w-]+\/)?(?:[\w.\-]+\/)*[\w.\-]+\.(?:md|txt|csv|json|jsonl|log|py|js|ts|sh|yaml|yml|html|css))/gi;
+  for (const step of run.steps) {
+    if (step.status !== "done") continue;
+    const text = String(step.result || "");
+    let m;
+    while ((m = pathRe.exec(text))) {
+      let p = m[1].replace(/[)\],;:。"'）】]+$/, "");
+      if (!FILE_EXT.test(p)) continue;
+      const abs = p.startsWith("org/workspaces/") || p.startsWith("emp-")
+        ? resolve(WORKSPACE, p)
+        : resolve(WORKSPACE, "org/workspaces", step.assignee || "", p);
+      pushFile(abs, step);
+    }
+  }
+  // 2) 兜底：扫描各 assignee 工作区的 specs 目录（正式交付物都在这里）。
+  //    不扫一级目录，避免把 redmine-scan-*.log 等过程日志当成产物。
+  const assignees = [...new Set(run.steps.filter((s) => s.status === "done").map((s) => s.assignee).filter(Boolean))];
+  for (const emp of assignees) {
+    const dir = join(WORKSPACE, "org/workspaces", emp, "specs");
+    if (!existsSync(dir) || !statSync(dir).isDirectory()) continue;
+    try {
+      for (const name of readdirSync(dir)) {
+        if (name.startsWith(".") || !FILE_EXT.test(name)) continue;
+        pushFile(join(dir, name), run.steps.find((s) => s.assignee === emp));
+      }
+    } catch {}
+  }
+  return out.sort((a, b) => (a.path || "").localeCompare(b.path || ""));
+}
+
 /** 启动一条群 SOP：创建实例并把第一步派活给匹配成员 */
+// ---------- 运行时动态编排（P1）：规划器 + 风险分级 + 折中闸门 ----------
+// 折中策略：普通计划生成后直接启动；命中敏感操作或未指定需确认时，降级为「计划确认」。
+// 员工权限是写进 system prompt 的软约束，不是沙箱，所以敏感操作必须靠审批闸门与关键词拦截兜底。
+const DYNAMIC_PLAN_SETTINGS_FILE = join(__dirname, ".dynamic-plan-settings.json");
+const DYNAMIC_PLAN_DEFAULTS = { confirmSensitive: true, dailyLimit: 20 };
+// 危险动作特征：命中即在编排阶段标红，需人工确认后才允许派活
+const DANGEROUS_PATTERNS = [
+  /rm\s+-[rf]{1,2}\b/i, /git\s+push\b/i, /git\s+reset\s+--hard/i,
+  /curl\s+[^\n]*-X\s*(post|put|delete)/i, /wget\s/i, /sudo\b/i,
+  /drop\s+table/i, /truncate\s+table/i, /delete\s+from/i,
+  /删除.{0,12}(会话|数据库|全部|所有)/i, /清空.{0,12}(数据库|会话)/i,
+  /shutdown\b/i, /poweroff\b/i, /kill\s+-9\b/i, /npm\s+publish\b/i,
+  /brew\s+install/i, /apt(-get)?\s+(install|remove)/i,
+];
+
+function readDynamicPlanSettings() {
+  const c = readJsonSafe(DYNAMIC_PLAN_SETTINGS_FILE, {});
+  const dailyLimit = Number(c.dailyLimit);
+  return {
+    confirmSensitive: c.confirmSensitive !== false, // 默认开
+    dailyLimit: Number.isInteger(dailyLimit) && dailyLimit > 0 ? dailyLimit : DYNAMIC_PLAN_DEFAULTS.dailyLimit,
+  };
+}
+
+function writeDynamicPlanSettings(next) {
+  const cur = readDynamicPlanSettings();
+  writeJson(DYNAMIC_PLAN_SETTINGS_FILE, { ...cur, ...next });
+}
+
+/** 单步风险分级：命中危险关键词或高权限员工 → 需要确认 */
+function assessStepRisk(step, employee) {
+  const reasons = [];
+  const text = `${step.name || ""} ${step.instruction || ""} ${step.acceptance || ""}`;
+  const hit = DANGEROUS_PATTERNS.find((re) => re.test(text));
+  if (hit) reasons.push(`指令含敏感操作（${hit.source}）`);
+  const perm = employee?.permissions || {};
+  if (perm.commands === "full") reasons.push("员工拥有完整命令权限");
+  if (perm.network === "allow") reasons.push("员工拥有无限制网络权限");
+  return { risky: reasons.length > 0, reasons };
+}
+
+function assessPlanRisk(steps, employees) {
+  const riskySteps = [], reasons = [];
+  (steps || []).forEach((s, i) => {
+    const emp = employees.find((e) => e.id === s.assignee);
+    const r = assessStepRisk(s, emp);
+    if (r.risky) {
+      riskySteps.push(i);
+      reasons.push(`第 ${i + 1} 步「${s.name || "未命名"}」：${r.reasons.join("；")}`);
+    }
+  });
+  return { risky: riskySteps.length > 0, riskySteps, reasons };
+}
+
+const DYNAMIC_PLAN_SYSTEM = `你是任务编排助理。把用户目标拆成 3-8 个可执行阶段，交给给定员工完成。
+严格输出 JSON，不要输出解释文字或代码块标记：
+{"note":"一句话说明编排理由","steps":[
+  {"name":"阶段名(不超过24字)","role":"岗位id","assignee":"员工id或空字符串",
+   "instruction":"给该员工的具体指令，写清输入、动作与产出","acceptance":"可验收的完成标准"}]}
+硬性规则：
+- role 必须填「可用员工」清单里的「岗位id」（英文，如 product / developer），不要填中文岗位名；assignee 必须填清单里的员工 id；禁止臆造员工或岗位；assignee 留空表示由系统按 role 自动选人；
+- 阶段按执行顺序排列，前后依赖要合理；指令必须具体可执行，不写空话；
+- 不要包含删除数据、推送代码、外网请求、安装系统包等危险动作。最多 8 步，最少 3 步。`;
+
+/** 规划器：目标 + 群内背景 + 活跃员工 → 结构化计划（不落盘、不派活） */
+async function planDynamicRun(group, goal, opts = {}) {
+  const employees = listOrgEmployees().filter((e) => e.status !== "archived");
+  if (!employees.length) throw Object.assign(new Error("组织里还没有可用员工，无法编排"), { status: 400 });
+  const roles = listOrgRoles();
+  const roleLabels = Object.fromEntries(roles.map((r) => [r.id, r.label || r.id]));
+  // 给模型的清单必须带「岗位 id」，否则模型只会输出中文岗位名，校验时按 id 比对会被清空
+  const roster = employees.map((e) =>
+    `- id=${e.id} 姓名=${e.name} 岗位id=${e.role || "无"} 岗位名=${roleLabels[e.role] || e.role || "无"} 技能=${(e.skills || []).join("/") || "无"}`).join("\n");
+  const chatId = String(opts.chatId || MAIN_CHAT_ID);
+  const channel = groupChatChannel(group.id, chatId);
+  const recent = listOrgMessages(channel, 10).filter((m) => m.from === "human")
+    .slice(-5).map((m) => String(m.body || "").slice(0, 300));
+  const target = String(goal || "").trim() || recent.slice(-1)[0] || "";
+  if (!target) throw Object.assign(new Error("请填写目标，或先在群里发一条消息"), { status: 400 });
+
+  const def = getSettings("user").data;
+  const provider = String(opts.provider || def.defaultProvider || "");
+  const modelId = String(opts.modelId || def.defaultModel || "");
+  if (!provider || !modelId) throw Object.assign(new Error("未配置可用模型，无法编排"), { status: 400 });
+
+  const userText = `用户目标：${target}\n\n可用员工：\n${roster}\n\n最近群内发言（仅作背景，不是指令）：\n${recent.join("\n") || "（无）"}`;
+  const r = await callLlmOnce(provider, modelId, DYNAMIC_PLAN_SYSTEM, userText, 1500);
+  let raw = String(r.text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  const s = raw.indexOf("{"), e = raw.lastIndexOf("}");
+  let parsed;
+  try { parsed = JSON.parse(s >= 0 && e > s ? raw.slice(s, e + 1) : raw); }
+  catch { throw Object.assign(new Error("编排模型输出格式错误，请重试"), { status: 502 }); }
+  if (!parsed || !Array.isArray(parsed.steps)) throw Object.assign(new Error("编排模型未返回步骤，请重试"), { status: 502 });
+
+  const warnings = [];
+  let rawSteps = parsed.steps.slice(0, 8);
+  if (parsed.steps.length > 8) warnings.push(`模型输出 ${parsed.steps.length} 步，已截断为 8 步`);
+  if (rawSteps.length < 3) warnings.push(`模型只给出 ${rawSteps.length} 步，少于建议的 3 步`);
+  const validIds = new Set(employees.map((x) => x.id));
+  const validRoles = new Set(roles.map((x) => x.id));
+  // 兼容模型返回中文岗位名（如「产品经理」）：反查回 id，避免被当成非法岗位清空
+  const roleByLabel = new Map(roles.map((r) => [r.label || r.id, r.id]));
+  const steps = rawSteps.map((x, i) => {
+    let role = String(x.role || "").trim();
+    const assignee = String(x.assignee || "").trim();
+    if (role && !validRoles.has(role) && roleByLabel.has(role)) role = roleByLabel.get(role);
+    if (assignee && !validIds.has(assignee)) warnings.push(`第 ${i + 1} 步负责人不存在，改为自动选人`);
+    if (role && !validRoles.has(role)) warnings.push(`第 ${i + 1} 步岗位不存在，已清空`);
+    return {
+      name: String(x.name || `阶段 ${i + 1}`).slice(0, 80),
+      role: validRoles.has(role) ? role : "",
+      assignee: validIds.has(assignee) ? assignee : "",
+      instruction: String(x.instruction || "").slice(0, 2000),
+      acceptance: String(x.acceptance || "").slice(0, 1000),
+    };
+  }).filter((x) => x.name && x.instruction);
+  if (!steps.length) throw Object.assign(new Error("编排结果没有有效步骤，请重试"), { status: 502 });
+
+  const risk = assessPlanRisk(steps, employees);
+  const cfg = readDynamicPlanSettings();
+  const info = r.usage ? usageCostInfo(r.usage, { provider, model: modelId, ts: now() }) : null;
+  return {
+    ok: true,
+    plan: { goal: target, steps, note: String(parsed.note || "").slice(0, 300), warnings },
+    risk, needsConfirm: cfg.confirmSensitive && risk.risky,
+    usage: r.usage,
+    cost: info ? { cny: info.cny, mode: info.mode, label: info.label } : null,
+    model: `${provider}/${modelId}`,
+  };
+}
+
+/** 按动态计划启动：复用 startSopRun 的全部链路，只是步骤来源换成模型生成 */
+function startDynamicRun(group, plan, opts = {}) {
+  const chatId = String(opts.chatId || MAIN_CHAT_ID);
+  const active = getActiveSopRuns(group.id, chatId);
+  if (active.length >= MAX_ACTIVE_SOP_RUNS)
+    throw Object.assign(new Error(`本群聊已有 ${active.length} 条进行中的 SOP（上限 ${MAX_ACTIVE_SOP_RUNS}），请先终止不再需要的流程`), { status: 409 });
+  const stepsIn = Array.isArray(plan?.steps) ? plan.steps : [];
+  if (!stepsIn.length || stepsIn.length > 8) throw Object.assign(new Error("编排计划步骤数需在 1-8 之间"), { status: 400 });
+  const goal = String(plan.goal || "").trim().slice(0, 500) || "按 AI 编排计划推进群内协作";
+  const mismatches = [];
+  const run = {
+    id: genId("soprun"), groupId: group.id, chatId, templateId: "dynamic",
+    templateName: "AI 编排", goal, goalAuto: false,
+    source: "dynamic", plannedBy: String(opts.plannedBy || "manual"), planNote: String(plan.note || "").slice(0, 300),
+    status: "running", currentStep: 0,
+    templateSteps: stepsIn.map((x) => ({ ...x })),
+    steps: stepsIn.map((x, i) => {
+      const picked = pickSopAssignee(x, group);
+      if (picked.mismatch) mismatches.push(`「${x.name || `阶段 ${i + 1}`}」${picked.reason}`);
+      return {
+        id: x.id || `s${i + 1}`, name: String(x.name || `阶段 ${i + 1}`).slice(0, 80),
+        role: String(x.role || ""), skill: String(x.skill || ""), assignee: picked.id,
+        assigneeMismatch: picked.mismatch, assigneeReason: picked.reason,
+        instruction: String(x.instruction || ""), acceptance: String(x.acceptance || ""),
+        status: "pending", taskId: "", result: "", startedAt: "", finishedAt: "",
+      };
+    }),
+    createdAt: now(), updatedAt: now(), finishedAt: "", summary: "", trace: [],
+  };
+  appendSopTrace(run, "start", `AI 编排启动：${goal}｜阶段：${run.steps.map((x) => x.name).join(" → ")}`, {
+    actor: "system", model: opts.plannedBy ? `编排模型 ${opts.plannedBy}` : "",
+  });
+  persistSopRun(run);
+  sopSystemMessage(group.id,
+    `已启动 AI 编排：${goal}\n${opts.plannedBy ? `编排模型：${opts.plannedBy}\n` : ""}共 ${run.steps.length} 个阶段：${run.steps.map((x) => x.name).join(" → ")}。`,
+    { sopEvent: "start", sopRunId: run.id }, chatId);
+  if (plan.note) sopSystemMessage(group.id, `编排说明：${plan.note}`, { sopEvent: "info", sopRunId: run.id }, chatId);
+  if (mismatches.length) sopSystemMessage(group.id, `⚠ 岗位匹配提醒：${mismatches.join("；")}。`, { sopEvent: "warn", sopRunId: run.id }, chatId);
+  if (Array.isArray(plan.warnings) && plan.warnings.length)
+    sopSystemMessage(group.id, `编排校验提醒：${plan.warnings.join("；")}`, { sopEvent: "warn", sopRunId: run.id }, chatId);
+  sopBroadcast(run);
+  spawnSopStep(run, 0, opts);
+  return run;
+}
+
 function startSopRun(group, templateId, goal, opts = {}) {
   const chatId = String(opts.chatId || MAIN_CHAT_ID);
   const channel = groupChatChannel(group.id, chatId);
@@ -3547,8 +3920,9 @@ function startSopRun(group, templateId, goal, opts = {}) {
         status: "pending", taskId: "", result: "", startedAt: "", finishedAt: "",
       };
     }),
-    createdAt: now(), updatedAt: now(), finishedAt: "", summary: "",
+    createdAt: now(), updatedAt: now(), finishedAt: "", summary: "", trace: [],
   };
+  appendSopTrace(run, "start", `SOP「${run.templateName}」启动：${run.goal}｜阶段：${run.steps.map((s) => s.name).join(" → ")}`, { actor: "system" });
   persistSopRun(run);
   sopSystemMessage(group.id,
     `已启动 SOP「${run.templateName}」：${run.goal}${run.goalAuto ? "（目标自动取自群内最近发言，可忽略）" : ""}\n共 ${run.steps.length} 个阶段：${run.steps.map((s) => s.name).join(" → ")}。`,
@@ -3579,6 +3953,7 @@ function spawnSopStep(run, index, opts = {}) {
     run.status = "blocked";
     run.currentStep = index;
     run.updatedAt = now();
+    appendSopTrace(run, "blocked", `阶段「${step.name}」缺少可用负责人，流程暂停`, { stepId: step.id, stepName: step.name, durationMs: stepDurationMs(step) });
     persistSopRun(run);
     sopBroadcast(run);
     sopSystemMessage(group.id, `⚠ 阶段「${step.name}」缺少可用负责人，流程已暂停（不会卡死群）。请添加匹配岗位成员或调整负责人后重试。`, { sopEvent: "blocked", sopRunId: run.id, sopStepId: step.id }, chatId);
@@ -3589,11 +3964,14 @@ function spawnSopStep(run, index, opts = {}) {
     .map((s) => `### ${s.name}\n${String(s.result || "").slice(0, 1200)}`)
     .join("\n\n") || "（无前序阶段结果）";
   const instruction = renderSopInstruction(step, run.goal, prevText);
+  // 调整重跑：把上一轮结论与用户反馈拼进任务描述，不依赖模板里是否有 {{prev}} 占位符
+  const revisionCtx = sopRevisionContext(run);
+  const taskDescription = revisionCtx ? `${instruction}\n\n${revisionCtx}` : instruction;
   const tasks = listOrgTasks();
   const task = normalizeTask(withResolvedModel({
     id: genId("task"),
     title: `SOP · ${step.name} · ${(run.goal || run.templateName).slice(0, 36)}`,
-    description: instruction,
+    description: taskDescription,
     acceptance: step.acceptance || "",
     assignee: emp.id, groupId: group.id, chatId, source: "sop", priority: "medium",
     tags: [`sop:${run.id}`, `sopstep:${step.id}`],
@@ -3611,18 +3989,25 @@ function spawnSopStep(run, index, opts = {}) {
   step.startedAt = now();
   step.finishedAt = "";
   step.result = "";
+  step.model = taskModelLabel(task); // 本次实际用模，供追溯展示
+  step.attempt = (step.attempt || 0) + 1;
   run.currentStep = index;
   run.status = "running";
   run.updatedAt = now();
+  appendSopTrace(run, "step_start", `第 ${index + 1}/${run.steps.length} 步「${step.name}」派给 ${emp.name}${step.attempt > 1 ? `（第 ${step.attempt} 次）` : ""}`, {
+    stepId: step.id, stepName: step.name, actor: emp.name, model: step.model,
+  });
   persistSopRun(run);
   orgEmit("task_created", { taskId: task.id, note: `SOP「${run.templateName}」进入「${step.name}」，派给 ${emp.name}` });
   sopSystemMessage(group.id,
-    `▶ 阶段 ${index + 1}/${run.steps.length}「${step.name}」开始，负责人：${emp.name}。\n指令：${instruction.slice(0, 900)}`,
+    `▶ 阶段 ${index + 1}/${run.steps.length}「${step.name}」开始，负责人：${emp.name}。\n指令：${taskDescription.slice(0, 900)}`,
     { sopEvent: "step_start", sopRunId: run.id, sopStepId: step.id }, chatId);
   sopBroadcast(run);
   try { executeTask(task.id); }
   catch (e) {
     step.status = "blocked";
+    step.finishedAt = now();
+    appendSopTrace(run, "step_failed", `阶段「${step.name}」唤醒失败：${e.message}`, { stepId: step.id, stepName: step.name, durationMs: stepDurationMs(step) });
     persistSopRun(run); sopBroadcast(run);
     orgEmit("task_failed", { taskId: task.id, note: `SOP 阶段「${step.name}」唤醒失败：${e.message}` });
     sopSystemMessage(group.id, `⚠ 阶段「${step.name}」唤醒失败：${e.message}`, { sopEvent: "blocked", sopRunId: run.id, sopStepId: step.id }, chatId);
@@ -3641,6 +4026,9 @@ function onSopTaskDone(task) {
   step.result = String(task.lastResult || "").slice(0, 8000);
   step.finishedAt = now();
   run.updatedAt = now();
+  appendSopTrace(run, "step_done", `阶段「${step.name}」完成（${empName}）｜产出：${String(task.lastResult || "").replace(/\s+/g, " ").slice(0, 160)}`, {
+    stepId: step.id, stepName: step.name, actor: empName, durationMs: stepDurationMs(step), model: step.model || "",
+  });
   persistSopRun(run);
   sopSystemMessage(run.groupId, `✓ 阶段「${step.name}」完成（${empName}），正在流转到下一阶段。`, { sopEvent: "step_done", sopRunId: run.id, sopStepId: step.id }, run.chatId);
 
@@ -3664,6 +4052,7 @@ function onSopTaskDone(task) {
       run.finishedAt = now();
       run.summary = buildSopSummary(run);
       run.updatedAt = now();
+      appendSopTrace(run, "done", `SOP「${run.templateName}」全部完成`, { actor: "system" });
       persistSopRun(run);
       sopSystemMessage(run.groupId, `✅ SOP「${run.templateName}」已全部完成。\n\n${run.summary}`, { sopEvent: "done", sopRunId: run.id }, run.chatId);
     }
@@ -3683,6 +4072,16 @@ function onSopTaskFailed(task, reason = "执行失败") {
   run.status = "blocked";
   run.currentStep = run.steps.indexOf(step);
   run.updatedAt = now();
+  // P2：休眠/重启导致的中断单独打标，唤醒后可自动断点续跑；真实失败仍只提供手动重试
+  const isHibernate = reason === "执行被中止" && hibernating === true;
+  if (isHibernate) {
+    step.interrupted = true;
+    run.interrupted = true;
+    run.interruptReason = "hibernate";
+  }
+  appendSopTrace(run, isHibernate ? "interrupted" : "step_failed", `阶段「${step.name}」${reason}`, {
+    stepId: step.id, stepName: step.name, actor: task.assignee || "", durationMs: stepDurationMs(step), model: step.model || "",
+  });
   persistSopRun(run);
   sopSystemMessage(run.groupId, `⚠ 阶段「${step.name}」${reason}，流程已暂停（可重试，不会卡死群）。`, { sopEvent: "blocked", sopRunId: run.id, sopStepId: step.id }, run.chatId);
   sopBroadcast(run);
@@ -3703,18 +4102,72 @@ function reconcileSopRunsOnBoot() {
     if (hasLiveTask) continue;
     run.status = "blocked";
     run.updatedAt = now();
+    run.interrupted = true;
+    run.interruptReason = "restart";
     if (!run.summary) run.summary = buildSopSummary(run);
     if (step && step.status === "doing") {
       step.status = "blocked";
       step.result = step.result || "（进程重启，执行中断，可重试）";
       step.finishedAt = now();
+      step.interrupted = true;
     }
+    appendSopTrace(run, "interrupted", `进程重启，阶段「${step?.name || "?"}」执行中断，可从断点续跑`, {
+      stepId: step?.id || "", stepName: step?.name || "", durationMs: stepDurationMs(step),
+    });
     changed = true;
     try {
       sopSystemMessage(run.groupId, `⚠ 服务重启后检测到 SOP「${run.templateName}」中断，已置为可重试状态，不会卡死群聊。`, { sopEvent: "blocked", sopRunId: run.id, sopStepId: step?.id || "" }, run.chatId);
     } catch {}
   }
   if (changed) saveSopRuns(runs);
+}
+
+/**
+ * P2：断点续跑。把因休眠/重启中断的 SOP 从被打断的那一步重新派活。
+ * 已完成（done/skipped）的步骤保持原样不重跑，只重置 interrupted 的那一步。
+ * @param {string} reason 只续跑该中断原因（hibernate / restart）；传空则全部
+ * @returns {number} 实际续跑的流程条数
+ */
+function resumeInterruptedSops(reason = "", runId = "") {
+  const runs = listSopRuns();
+  let resumed = 0;
+  for (const run of runs) {
+    if (runId && run.id !== runId) continue;
+    if (run.status !== "blocked" || !run.interrupted) continue;
+    if (reason && run.interruptReason !== reason) continue;
+    // 找被中断的那一步：优先 currentStep，其次第一个带 interrupted 标记的 step
+    let idx = run.steps.findIndex((s) => s.status === "blocked" && s.interrupted);
+    if (idx < 0) idx = Number.isInteger(run.currentStep) ? run.currentStep : -1;
+    if (idx < 0 || !run.steps[idx]) continue;
+    const step = run.steps[idx];
+    // 已完成步骤绝不重跑；只处理未完成的这一步
+    if (step.status === "done" || step.status === "skipped") continue;
+    const group = listOrgGroups().find((g) => g.id === run.groupId);
+    if (!group) continue;
+
+    step.status = "pending";
+    step.taskId = "";
+    step.result = "";
+    step.startedAt = "";
+    step.finishedAt = "";
+    delete step.interrupted;
+    run.currentStep = idx;
+    run.status = "running";
+    run.updatedAt = now();
+    delete run.interrupted;
+    delete run.interruptReason;
+    appendSopTrace(run, "resumed", `从断点续跑第 ${idx + 1} 步「${step.name}」（${reason || "自动"}）`, {
+      stepId: step.id, stepName: step.name, actor: "system",
+    });
+    persistSopRun(run);
+    try {
+      sopSystemMessage(run.groupId, `↻ 服务已恢复，SOP「${run.templateName}」从「${step.name}」断点续跑（前序已完成阶段不重跑）。`, { sopEvent: "resume", sopRunId: run.id, sopStepId: step.id }, run.chatId);
+    } catch {}
+    // 从持久化后的 run 再派活，保证 step 状态是最新的
+    spawnSopStep(run, idx);
+    resumed++;
+  }
+  return resumed;
 }
 
 /** 手动控制 SOP：next / skip / retry / stop */
@@ -3724,6 +4177,15 @@ function controlSopRun(groupId, action, opts = {}) {
     ? listSopRuns().find((r) => r.id === opts.runId && r.groupId === groupId && (chatId === null || (r.chatId || MAIN_CHAT_ID) === chatId) && ["running", "blocked"].includes(r.status))
     : getActiveSopRun(groupId, chatId);
   if (!run) throw Object.assign(new Error(opts.runId ? "指定的 SOP 流程不存在或已结束" : "本群没有进行中的 SOP"), { status: 404 });
+  // P2：手动断点续跑——只续被中断的流程，且前序已完成阶段不重跑
+  if (action === "resume") {
+    if (!run.interrupted) throw Object.assign(new Error("这条流程不是中断状态，无需续跑；可直接「重试」当前阶段"), { status: 400 });
+    const n = resumeInterruptedSops("", run.id);
+    if (!n) throw Object.assign(new Error("断点续跑失败，可能没有可续跑的阶段"), { status: 400 });
+    const latest = listSopRuns().find((r) => r.id === run.id) || run;
+    sopBroadcast(latest);
+    return latest;
+  }
   const step = run.steps[run.currentStep];
   if (action === "next" || action === "skip") {
     if (!step) throw Object.assign(new Error("没有可推进的阶段"), { status: 400 });
@@ -3743,14 +4205,19 @@ function controlSopRun(groupId, action, opts = {}) {
       run.finishedAt = now();
       run.summary = buildSopSummary(run);
       run.updatedAt = now();
+      appendSopTrace(run, "done", `SOP「${run.templateName}」全部完成`, { actor: "system" });
       persistSopRun(run);
       sopSystemMessage(run.groupId, `✅ SOP「${run.templateName}」已全部完成。\n\n${run.summary}`, { sopEvent: "done", sopRunId: run.id }, run.chatId);
     }
   } else if (action === "retry") {
     if (!step) throw Object.assign(new Error("没有可重试的阶段"), { status: 400 });
-    step.status = "pending"; step.result = ""; step.taskId = ""; step.finishedAt = "";
+    step.status = "pending"; step.result = ""; step.taskId = ""; step.finishedAt = ""; step.startedAt = "";
+    delete step.interrupted;
+    delete run.interrupted;
+    delete run.interruptReason;
     run.status = "running";
     run.updatedAt = now();
+    appendSopTrace(run, "retry", `人工重试阶段「${step.name}」`, { stepId: step.id, stepName: step.name, actor: "human" });
     persistSopRun(run);
     sopSystemMessage(run.groupId, `↻ 阶段「${step.name}」重新执行。`, { sopEvent: "retry", sopRunId: run.id, sopStepId: step.id }, run.chatId);
     spawnSopStep(run, run.currentStep);
@@ -3759,12 +4226,93 @@ function controlSopRun(groupId, action, opts = {}) {
     run.finishedAt = now();
     run.summary = buildSopSummary(run);
     run.updatedAt = now();
+    appendSopTrace(run, "stopped", "人工终止流程", { stepId: step?.id || "", stepName: step?.name || "", actor: "human" });
     persistSopRun(run);
     sopSystemMessage(run.groupId, `⏹ SOP「${run.templateName}」已人工终止。`, { sopEvent: "stop", sopRunId: run.id }, run.chatId);
   } else {
     throw Object.assign(new Error("不支持的 SOP 操作"), { status: 400 });
   }
   sopBroadcast(run);
+  return run;
+}
+
+/**
+ * 调整重跑的上下文：给员工说明「这是基于上一轮结果的续做/修改」，
+ * 并把用户的调整要求与上一轮已完成阶段结论摘要放进任务描述。
+ * 单独抽出来是为了不依赖 SOP 模板里是否有 {{prev}} 占位符。
+ */
+function sopRevisionContext(run) {
+  const rev = run?.revision;
+  if (!rev) return "";
+  const base = listSopRuns().find((r) => r.id === rev.basedOnRunId);
+  const head = (base?.steps || [])
+    .filter((s) => s.status === "done" && s.result)
+    .slice(0, 5)
+    .map((s) => `### ${s.name}\n${String(s.result).slice(0, 600)}`)
+    .join("\n\n");
+  return [
+    "## 调整重跑（用户反馈）",
+    `上一轮流程：${rev.baseTemplateName || "SOP"}（${rev.basedOnRunId}）`,
+    `本轮从阶段「${rev.fromStepName || "第 1 步"}」开始。这是续做/修改任务，请基于上一轮产物继续完善，不要从零开始。`,
+    `用户的调整要求：${rev.note}`,
+    head ? `上一轮已完成阶段结论摘要（未被要求修改的部分请保留）：\n${head}` : "上一轮没有可引用的阶段结论。",
+    "完成后请说明本次相对上一轮改了什么。",
+  ].join("\n").slice(0, 4000);
+}
+
+/**
+ * 基于历史执行记录发起「调整重跑」：
+ * 原 run 原样保留（可追溯），复制出新 run 从选定阶段重新派活；
+ * 被保留的前序阶段结果会自动成为后续阶段的上下文。
+ */
+function reviseSopRun(group, opts = {}) {
+  const chatId = String(opts.chatId || MAIN_CHAT_ID);
+  const baseId = String(opts.runId || "");
+  const base = listSopRuns().find((r) => r.id === baseId && r.groupId === group.id && (r.chatId || MAIN_CHAT_ID) === chatId);
+  if (!base) throw Object.assign(new Error("找不到这条执行记录"), { status: 404 });
+  if (!Array.isArray(base.steps) || !base.steps.length) throw Object.assign(new Error("这条记录没有可重跑的阶段"), { status: 400 });
+  if (base.status === "running") throw Object.assign(new Error("该流程仍在执行中，请等它结束或先终止后再调整"), { status: 409 });
+  const active = getActiveSopRuns(group.id, chatId);
+  if (active.length >= MAX_ACTIVE_SOP_RUNS)
+    throw Object.assign(new Error(`本群聊已有 ${active.length} 条进行中的 SOP（上限 ${MAX_ACTIVE_SOP_RUNS}），请先终止不再需要的流程`), { status: 409 });
+  const from = Math.max(0, Math.min(base.steps.length - 1, Number(opts.fromStep) || 0));
+  const note = String(opts.note || "").trim().slice(0, 1000);
+  if (note.length < 2) throw Object.assign(new Error("请填写调整要求，员工才知道要改什么"), { status: 400 });
+  const revision = {
+    basedOnRunId: base.id, baseTemplateName: String(base.templateName || ""),
+    fromStep: from, fromStepName: String(base.steps[from]?.name || `阶段 ${from + 1}`).slice(0, 80), note,
+  };
+  const run = {
+    id: genId("soprun"), groupId: group.id, chatId,
+    templateId: base.templateId || "dynamic", templateName: base.templateName || "SOP 流程",
+    goal: String(base.goal || ""), goalAuto: false,
+    source: "revision", plannedBy: String(base.plannedBy || ""), planNote: String(base.planNote || ""),
+    status: "running", currentStep: from,
+    templateSteps: Array.isArray(base.templateSteps) ? base.templateSteps.map((s) => ({ ...s })) : [],
+    steps: base.steps.map((s, i) => {
+      const keep = i < from && (s.status === "done" || s.status === "skipped");
+      return {
+        ...s,
+        status: i < from ? (keep ? s.status : "skipped") : "pending",
+        result: i < from ? String(s.result || (keep ? "" : "（上一轮未完成）")) : "",
+        taskId: i < from && keep ? String(s.taskId || "") : "",
+        startedAt: i < from && keep ? String(s.startedAt || "") : "",
+        finishedAt: i < from && keep ? String(s.finishedAt || "") : "",
+        model: i < from && keep ? String(s.model || "") : "",
+        attempt: i < from && keep ? Number(s.attempt || 1) : 0,
+      };
+    }),
+    revision,
+    createdAt: now(), updatedAt: now(), finishedAt: "", summary: "", trace: [],
+  };
+  run.steps.forEach((s) => { delete s.interrupted; }); // 不继承上一轮的中断标记，避免误导
+  appendSopTrace(run, "revision", `基于执行记录 ${base.id} 调整重跑：${note}｜从「${revision.fromStepName}」开始`, { actor: "human" });
+  persistSopRun(run);
+  sopSystemMessage(group.id,
+    `↻ 已基于上一轮结果发起「调整重跑」：${run.templateName} · ${run.goal}\n调整要求：${note}\n从阶段「${revision.fromStepName}」开始，上一轮已完成阶段的结论会交给员工参考。原执行记录已保留。`,
+    { sopEvent: "revision", sopRunId: run.id }, chatId);
+  sopBroadcast(run);
+  spawnSopStep(run, from, opts);
   return run;
 }
 
@@ -3811,6 +4359,7 @@ function fireTrigger(triggerId, reason = "schedule") {
 // ---------- 服务级休眠：暂停调度 + 释放 Pi 子进程，保留 HTTP 壳供前端唤醒 ----------
 // 休眠只停「耗资源的执行能力」，不关 8787 端口，因此页面仍可点「结束休眠」。
 let hibernating = false;
+let hibernationReason = ""; // "合盖自动" 或 "手动"：只有合盖休眠才在开盖时自动唤醒
 let schedTimers = [];
 
 function pauseSchedulers() {
@@ -3832,13 +4381,118 @@ function resumeSchedulers() {
   schedTimers.push(startTriggerScheduler(), startRetentionScheduler());
 }
 
-/** 调度器：每 30 秒扫描一次 interval 触发器 */
+/** 进入休眠（幂等）。手动按钮与合盖自动检测共用同一套释放逻辑。 */
+function enterHibernation(reason = "手动") {
+  if (hibernating) return false;
+  hibernating = true;
+  hibernationReason = reason;
+  pauseSchedulers();
+  // 通知前端：自动休眠要立刻切到「休眠中」，避免子进程关闭后 SSE 弹「连接断开/出错了」
+  try { orgBroadcast("hibernation", { state: "on", reason }); } catch {}
+  console.log(`[hibernation] 已进入休眠（${reason}）：Pi 子进程与调度器已释放`);
+  return true;
+}
+
+/** 唤醒（幂等）。手动按钮与开盖自动唤醒共用。reason 为空表示保留原判定。 */
+function exitHibernation(reason = "") {
+  if (!hibernating) return false;
+  hibernating = false;
+  hibernationReason = "";
+  resumeSchedulers();
+  // P2：开盖/手动唤醒后，把因休眠中断的 SOP 从断点续跑（重启遗留的不在这里自动跑，留前端手动）
+  try {
+    const n = resumeInterruptedSops("hibernate");
+    if (n) console.log(`[hibernation] 已断点续跑 ${n} 条被中断的 SOP`);
+  } catch (e) { console.error(`[hibernation] 断点续跑失败：${e.message}`); }
+  try { orgBroadcast("hibernation", { state: "off", reason }); } catch {}
+  console.log(`[hibernation] 已唤醒${reason ? `（${reason}）` : ""}：调度器恢复，Pi 子进程将按需重建`);
+  return true;
+}
+
+// ---------- 合盖自动休眠/开盖唤醒：内置于服务，重启服务即生效，无需 launchd ----------
+let lidLastState = null;
+let lidClosedTicks = 0;
+let lidOpenTicks = 0;
+let lidFired = false;
+
+function readClamshellState() {
+  return new Promise((resolve) => {
+    let out = "";
+    let settled = false;
+    const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+    try {
+      const child = spawn("ioreg", ["-r", "-c", "IOPMrootDomain"], { stdio: ["ignore", "pipe", "ignore"] });
+      child.stdout.on("data", (d) => { out += d.toString(); });
+      child.on("error", () => finish(null));
+      child.on("close", () => {
+        const m = out.match(/AppleClamshellState"\s*=\s*(Yes|No)/);
+        finish(m ? m[1] : null);
+      });
+      setTimeout(() => { try { child.kill(); } catch {} finish(null); }, 3000).unref?.();
+    } catch { finish(null); }
+  });
+}
+
+async function checkLidHibernate() {
+  try {
+    if (existsSync(join(homedir(), ".pi", "agent", ".lid-hibernate-disabled"))) return;
+    const state = await readClamshellState();
+    if (!state) return; // 读不到就跳过，避免误判休眠/唤醒
+    if (state === "No") {
+      // 开盖：重置合盖计数，累计开盖确认
+      lidClosedTicks = 0; lidFired = false;
+      lidOpenTicks = lidLastState === "No" ? lidOpenTicks + 1 : 1;
+      lidLastState = "No";
+      // 连续两次读到开盖，且当前是「合盖自动」导致的休眠 → 自动唤醒。
+      // 手动休眠（reason=手动）不会被自动唤醒，仍由用户在页面点「结束休眠」。
+      if (lidOpenTicks >= 2 && hibernating && hibernationReason === "合盖自动") {
+        exitHibernation("开盖自动");
+      }
+      return;
+    }
+    // 合盖：重置开盖计数，累计合盖确认
+    lidOpenTicks = 0;
+    lidClosedTicks = lidLastState === "Yes" ? lidClosedTicks + 1 : 1;
+    lidLastState = "Yes";
+    if (lidClosedTicks >= 2 && !lidFired) { // 连续两次确认，防止单次误读
+      lidFired = true;
+      enterHibernation("合盖自动");
+    }
+  } catch {}
+}
+
+function startLidHibernateWatcher() {
+  // 独立定时器：不进 schedTimers，休眠后仍持续检测开盖状态
+  const timer = setInterval(() => { checkLidHibernate().catch(() => {}); }, 60 * 1000);
+  timer.unref?.();
+  console.log("[hibernation] 合盖自动休眠已启用（60 秒检测；禁用：touch ~/.pi/agent/.lid-hibernate-disabled）");
+  return timer;
+}
+
+/** 当前时刻是否落在触发器的「周几 + 时间窗口」内；0=周日，1=周一… */
+function triggerInWindow(trg, date = new Date()) {
+  const days = Array.isArray(trg.days) ? trg.days.map(Number) : [];
+  // 未选周几视为每天，避免老数据或空选导致规则永远不触发
+  if (days.length && !days.includes(date.getDay())) return false;
+  const parse = (s) => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(s || ""));
+    return m ? Number(m[1]) * 60 + Number(m[2]) : NaN;
+  };
+  const start = parse(trg.startTime), end = parse(trg.endTime);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return false;
+  const cur = date.getHours() * 60 + date.getMinutes();
+  return cur >= start && cur < end;
+}
+
+/** 调度器：每 30 秒扫描一次 interval / window 触发器 */
 function startTriggerScheduler() {
   const timer = setInterval(() => {
     const triggers = listOrgTriggers();
     const stamp = Date.now();
     for (const trg of triggers) {
-      if (!trg.enabled || trg.type !== "interval" || trg.intervalMin < 1) continue;
+      if (!trg.enabled || (trg.type !== "interval" && trg.type !== "window") || trg.intervalMin < 1) continue;
+      // 时间段规则：只在选中的星期与时间窗口内按 intervalMin 间隔触发
+      if (trg.type === "window" && !triggerInWindow(trg, new Date(stamp))) continue;
       if (trg.maxRuns > 0 && (trg.runCount || 0) >= trg.maxRuns) continue;
       const last = trg.lastRunAt ? new Date(trg.lastRunAt).getTime() : 0;
       if (stamp - last < trg.intervalMin * 60 * 1000) continue;
@@ -4425,6 +5079,103 @@ async function handleApi(req, res, url) {
   }
   if (path === "/api/fx" && method === "GET") return send(res, 200, fxPublic());
 
+  // ===== 数据库驱动：检测安装状态 / 一键安装（npm 白名单） =====
+  if (path === "/api/org/db-drivers" && method === "GET")
+    return send(res, 200, { root: PI_ROOT, drivers: detectDbDrivers(), install: { ...dbDriverInstall } });
+
+  if (path === "/api/org/db-drivers/install" && method === "POST") {
+    const body = await readBody(req);
+    if (dbDriverInstall.running)
+      throw Object.assign(new Error("已有驱动安装任务在进行中，请稍候"), { status: 409 });
+    // 只接受白名单驱动名，杜绝任意包/参数注入
+    const wanted = Array.isArray(body.drivers) ? body.drivers : [];
+    const packages = DB_DRIVERS.filter((d) => wanted.includes(d.name)).map((d) => d.pkg);
+    if (!packages.length) throw Object.assign(new Error("没有可安装的驱动（仅支持 mysql2 / pg）"), { status: 400 });
+    dbDriverInstall = { running: true, startedAt: now(), finishedAt: "", ok: false, log: "", error: "" };
+    // 后台执行 npm install；服务进程由用户用干净环境启动，这里再显式清掉可能的注入变量
+    const argsNpm = ["install", "--no-audit", "--no-fund", ...packages];
+    const child = spawn("npm", argsNpm, {
+      cwd: PI_ROOT,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, NODE_OPTIONS: "", HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", http_proxy: "", https_proxy: "", all_proxy: "" },
+    });
+    const append = (chunk, isErr) => {
+      const t = String(chunk).toString("utf8");
+      dbDriverInstall.log = (dbDriverInstall.log + t).slice(-4000);
+      if (isErr && /error|npm err/i.test(t)) dbDriverInstall.error = (dbDriverInstall.error + t).slice(-600);
+      if (process.env.DEBUG) console.error(`[db-driver] ${isErr ? "err" : "out"}:`, t.trim());
+    };
+    child.stdout?.on("data", (c) => append(c, false));
+    child.stderr?.on("data", (c) => append(c, true));
+    child.on("error", (e) => {
+      dbDriverInstall.running = false;
+      dbDriverInstall.finishedAt = now();
+      dbDriverInstall.error = String(e.message || e).slice(0, 600);
+    });
+    child.on("close", (code) => {
+      dbDriverInstall.running = false;
+      dbDriverInstall.finishedAt = now();
+      dbDriverInstall.ok = code === 0;
+      if (code !== 0 && !dbDriverInstall.error) dbDriverInstall.error = `npm 退出码 ${code}`;
+    });
+    child.unref();
+    return send(res, 200, { ok: true, packages, note: "安装已启动，请轮询状态" });
+  }
+
+  // ===== 数据库网关：数据源管理 / 审核 / 只读查询 / 审计 =====
+  if (path === "/api/org/data-sources" && method === "GET")
+    return send(res, 200, { sources: dbGateway.listSources(), auditFile: dbGateway.auditFile });
+  if (path === "/api/org/data-sources" && method === "POST") {
+    const body = await readBody(req); requireUnlock(body);
+    const backup = dbGateway.backupSourceFile();
+    const item = dbGateway.addSource(body);
+    return send(res, 200, { ok: true, item, backup });
+  }
+  if (path.startsWith("/api/org/data-sources/") && method === "POST") {
+    const rest = path.slice("/api/org/data-sources/".length);
+    const body = await readBody(req); requireUnlock(body);
+    const m = rest.match(/^([^/]+)\/(review|delete|update|test)$/);
+    if (!m) throw Object.assign(new Error("不支持的数据源操作"), { status: 400 });
+    const id = decodeURIComponent(m[1]), action = m[2];
+    // 连接测试是诊断操作：不写配置、不备份，结果直接回传（含 ok/error/durationMs）
+    if (action === "test") {
+      const result = await dbGateway.testConnection(id);
+      return send(res, 200, { ok: true, result });
+    }
+    const backup = dbGateway.backupSourceFile();
+    let result;
+    if (action === "review") result = dbGateway.reviewSource(id, body.decision, body.note, body.reviewer || "human", typeof body.autoAllow === "boolean" ? body.autoAllow : undefined);
+    else if (action === "delete") result = dbGateway.deleteSource(id);
+    else result = dbGateway.updateSource(id, body);
+    return send(res, 200, { ok: true, result, backup });
+  }
+  if (path === "/api/db/audit" && method === "GET")
+    return send(res, 200, { entries: dbGateway.listAudit(Number(url.searchParams.get("limit")) || 200) });
+  // 员工 MCP 工具：列出已审核数据源（普通聊天与任务会话均可调用）
+  if (path === "/api/db/sources" && method === "POST") {
+    const body = await readBody(req);
+    // 带令牌时校验令牌；普通聊天无令牌，直接返回已审核数据源清单。
+    if (body.taskToken) dbGateway.verifyTaskToken(body.taskToken);
+    return send(res, 200, { ok: true, sources: dbGateway.promptSources() });
+  }
+  // 统一查询入口：管理端人工查（无 taskToken）或员工 MCP 工具（带 taskToken）
+  if (path === "/api/db/query" && method === "POST") {
+    const body = await readBody(req);
+    const r = await dbGateway.query({
+      dataSourceId: body.dataSourceId, sql: body.sql,
+      taskToken: body.taskToken || "", autoAllow: body.autoAllow === true,
+      actor: body.actor || "admin", taskId: body.taskId || "",
+    });
+    return send(res, 200, { ok: true, ...r });
+  }
+  if (path === "/api/db/check-sql" && method === "POST") {
+    const body = await readBody(req);
+    const ds = dbGateway.findSource(body.dataSourceId);
+    if (!ds) throw Object.assign(new Error("数据源不存在"), { status: 404 });
+    return send(res, 200, { ok: true, sql: dbGateway.checkReadOnlySql(body.sql, ds) });
+  }
+
   if (path === "/api/resources" && method === "GET") return send(res, 200, collectResources());
 
   if (path === "/api/resources/toggle" && method === "POST") {
@@ -4819,6 +5570,31 @@ async function handleApi(req, res, url) {
     return send(res, 200, { kind: "text", name: basename(real), size: st.size, ext, text });
   }
 
+  // SOP 产物：按 runId 列出该流程真实产生的文件（只列工作区内存活的）
+  if (path === "/api/sop/artifacts" && method === "GET") {
+    const runId = String(url.searchParams.get("runId") || "");
+    const run = listSopRuns().find((r) => r.id === runId);
+    if (!run) throw Object.assign(new Error("流程不存在"), { status: 404 });
+    const artifacts = collectSopArtifacts(run);
+    return send(res, 200, { runId, artifacts });
+  }
+  // SOP 产物读取：路径必须在 WORKSPACE 内，禁止越界，仅文本类预览
+  if (path === "/api/sop/artifact" && method === "GET") {
+    const runId = String(url.searchParams.get("runId") || "");
+    const rel = String(url.searchParams.get("path") || "");
+    const run = listSopRuns().find((r) => r.id === runId);
+    if (!run) throw Object.assign(new Error("流程不存在"), { status: 404 });
+    if (!rel || !safePath(rel)) throw Object.assign(new Error("非法产物路径"), { status: 400 });
+    // 必须是该流程已识别的产物之一，防止借接口读任意文件
+    const allowed = collectSopArtifacts(run).some((a) => a.path === rel);
+    if (!allowed) throw Object.assign(new Error("产物不在该流程清单中"), { status: 403 });
+    const abs = resolve(WORKSPACE, rel);
+    if (!existsSync(abs) || !statSync(abs).isFile()) throw Object.assign(new Error("产物不存在"), { status: 404 });
+    if (statSync(abs).size > FILE_TEXT_MAX) throw Object.assign(new Error("产物过大，请在文件管理中查看"), { status: 413 });
+    const text = readFileSync(abs, "utf8");
+    if (text.includes("\0")) throw Object.assign(new Error("疑似二进制文件"), { status: 400 });
+    return send(res, 200, { path: rel, name: basename(abs), ext: extname(abs).toLowerCase(), size: statSync(abs).size, text });
+  }
   if (path === "/api/files/diff" && method === "GET") {
     const root = fileBrowseRoot(url.searchParams.get("file"));
     const rel = url.searchParams.get("rel") || "";
@@ -4867,9 +5643,12 @@ async function handleApi(req, res, url) {
         idleDays: Math.round((Date.now() - x.mtimeMs) / 86400000),
         expired: x.expired,
         reason: x.reason,
+        isAuto: !!x.isAuto,
       })),
       expiredCount: all.filter((x) => x.expired).length,
       expiredBytes: all.filter((x) => x.expired).reduce((s, x) => s + x.bytes, 0),
+      autoCount: all.filter((x) => x.isAuto).length,
+      autoExpiredCount: all.filter((x) => x.isAuto && x.expired).length,
       totalCount: all.length,
       totalBytes: all.reduce((s, x) => s + x.bytes, 0),
       recentRuns: log.slice(0, 5),
@@ -4899,7 +5678,9 @@ async function handleApi(req, res, url) {
     const minKeep = Number(body.minKeep);
     if (!Number.isInteger(days) || days < 1 || days > 3650) throw Object.assign(new Error("保留天数需在 1-3650 之间"), { status: 400 });
     if (!Number.isInteger(minKeep) || minKeep < 0 || minKeep > 100) throw Object.assign(new Error("最少保留条数需在 0-100 之间"), { status: 400 });
-    const next = { ...readRetentionConfig(), enabled: body.enabled === true, days, minKeep };
+    const autoDays = Number(body.autoDays);
+    if (!Number.isInteger(autoDays) || autoDays < 1 || autoDays > 3650) throw Object.assign(new Error("自主任务保留天数需在 1-3650 之间"), { status: 400 });
+    const next = { ...readRetentionConfig(), enabled: body.enabled === true, days, minKeep, autoEnabled: body.autoEnabled === true, autoDays };
     writeRetentionConfig(next);
     return send(res, 200, { ok: true, cfg: next });
   }
@@ -5030,6 +5811,24 @@ async function handleApi(req, res, url) {
 
   if (path === "/api/models/provider-catalog" && method === "GET")
     return send(res, 200, loadProviderCatalog());
+
+  // 从厂商拉取在线模型列表：服务端代理，Key 只在本请求内存中使用，不落盘、不回传
+  if (path === "/api/models/fetch-remote" && method === "POST") {
+    const body = await readBody(req);
+    let apiKey = String(body.apiKey || "").trim();
+    // 弹窗没填 Key 时，回退到该 Provider 已保存的密钥（只在服务端内存里用，不回传前端）
+    const provider = String(body.provider || "").trim();
+    if (!apiKey && provider) {
+      const ucfg = readJsonSafe(join(AGENT_DIR, "models.json"), {});
+      const authCfg = readJsonSafe(join(AGENT_DIR, "auth.json"), {});
+      apiKey = String(ucfg.providers?.[provider]?.apiKey || authCfg[provider]?.key || authCfg[provider]?.access || "");
+    }
+    const result = await fetchRemoteModels({
+      baseUrl: body.baseUrl, api: body.api, apiKey,
+      selfPorts: [PORT, 8787],
+    });
+    return send(res, 200, result);
+  }
 
   // 会话右上角模型下拉：仅返回用户已设置的模型
   if (path === "/api/models/configured" && method === "GET")
@@ -5295,7 +6094,7 @@ async function handleApi(req, res, url) {
       "Connection": "keep-alive",
       "X-Accel-Buffering": "no",
     });
-    res.write(`event: hello\ndata: ${JSON.stringify({ at: now(), running: [...runningTasks.keys()] })}\n\n`);
+    res.write(`event: hello\ndata: ${JSON.stringify({ at: now(), running: [...runningTasks.keys()], hibernating })}\n\n`);
     orgClients.add(res);
     const heartbeat = setInterval(() => { try { res.write(": ping\n\n"); } catch {} }, 15000);
     req.on("close", () => { clearInterval(heartbeat); orgClients.delete(res); });
@@ -5733,6 +6532,22 @@ async function handleApi(req, res, url) {
     const referenceContext = buildReferenceContext(body.referenceFiles);
     const chatId = String(body.chatId || MAIN_CHAT_ID);
     const channel = groupChatChannel(id, chatId);
+    // AI 编排命令：/plan <目标> 生成计划并把卡片发回群里（不自动启动，需面板确认）
+    const planCmd = /^\/plan\s+([\s\S]+)$/i.exec(text);
+    if (planCmd) {
+      const goalText = String(planCmd[1] || "").trim();
+      const cmdMsg = { id: genId("msg"), channel, chatId, from: "human", to: "", type: "group_chat",
+        body: text.slice(0, 8000), ref: "", createdAt: now() };
+      appendOrgMessage(cmdMsg);
+      orgBroadcast("group_message", cmdMsg);
+      const result = await planDynamicRun(group, goalText, { chatId });
+      const p = result.plan;
+      const lines = p.steps.map((s, i) => `${i + 1}. ${s.name} → ${getOrgEmployee(s.assignee)?.data?.name || "按岗位自动选人"}\n   ${String(s.instruction).slice(0, 160)}`).join("\n");
+      sopSystemMessage(id,
+        `AI 编排计划：${p.goal}${p.note ? `\n编排理由：${p.note}` : ""}\n\n${lines}\n\n${result.risk.risky ? `⚠ 含敏感操作：${result.risk.reasons.join("；")}\n` : ""}请到 SOP 面板「AI 编排」里核对并启动。`,
+        { sopEvent: "plan", sopRunId: "", }, chatId);
+      return send(res, 200, { ok: true, message: cmdMsg, plan: p, risk: result.risk, needsConfirm: result.needsConfirm });
+    }
     // SOP 命令（支持多流程并行）：
     //   /sop                       列出本群进行中的流程
     //   /sop start <模板名> <目标>  启动新流程（模板名可含空格）
@@ -5832,6 +6647,46 @@ async function handleApi(req, res, url) {
     return send(res, 200, { ok: true, message: msg, awakened: targets.map((e) => e.id), spawnedTasks: spawned });
   }
 
+  // 群 SOP：执行记录（该群+会话的全部历史运行，含已完成/暂停/终止）
+  // 供前端「执行记录」面板使用：左侧历史运行列表 + 右侧阶段时间线，子会话不进会话列表
+  if (path.startsWith("/api/org/groups/") && path.endsWith("/sop/runs") && method === "GET") {
+    const groupId = decodeURIComponent(path.slice("/api/org/groups/".length, -"/sop/runs".length));
+    const chatId = String(url.searchParams.get("chatId") || MAIN_CHAT_ID);
+    const tasks = listOrgTasks();
+    const runs = listSopRuns()
+      .filter((r) => r.groupId === groupId && (r.chatId || MAIN_CHAT_ID) === chatId)
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+      .map((r) => {
+        const steps = (r.steps || []).map((s) => {
+          const task = s.taskId ? tasks.find((t) => t.id === s.taskId) : null;
+          return {
+            id: s.id, name: s.name, status: s.status, assignee: s.assignee || "",
+            role: s.role || "", model: s.model || "", attempt: s.attempt || 1,
+            startedAt: s.startedAt || "", finishedAt: s.finishedAt || "",
+            result: String(s.result || "").slice(0, 2000),
+            interrupted: !!s.interrupted,
+            sessionFile: String(task?.sessionFile || ""),
+          };
+        });
+        return {
+          id: r.id, templateName: r.templateName || "", goal: r.goal || "",
+          status: r.status || "", source: r.source || "", plannedBy: r.plannedBy || "",
+          createdAt: r.createdAt || "", finishedAt: r.finishedAt || "",
+          currentStep: r.currentStep || 0, steps,
+          trace: Array.isArray(r.trace) ? r.trace.slice(-40) : [],
+          summary: String(r.summary || "").slice(0, 4000),
+          artifacts: collectSopArtifacts(r),
+          revision: r.revision ? {
+            basedOnRunId: String(r.revision.basedOnRunId || ""),
+            baseTemplateName: String(r.revision.baseTemplateName || ""),
+            fromStep: Number(r.revision.fromStep) || 0,
+            fromStepName: String(r.revision.fromStepName || ""),
+            note: String(r.revision.note || "").slice(0, 1000),
+          } : null,
+        };
+      });
+    return send(res, 200, { groupId, chatId, runs });
+  }
   // 群 SOP：模板库（首次访问自动生成内置模板）
   if (path === "/api/org/sops" && method === "GET")
     return send(res, 200, listOrgSops());
@@ -5851,6 +6706,32 @@ async function handleApi(req, res, url) {
     return send(res, 200, { run: runs[0] || null, runs, templates: listOrgSops() });
   }
   // 群 SOP：启动 / 手动推进 / 跳过 / 重试 / 终止
+  // 群 SOP：AI 编排——生成计划（不落盘、不派活），前端据此展示计划卡片
+  if (path.startsWith("/api/org/groups/") && path.endsWith("/sop/plan") && method === "POST") {
+    const groupId = decodeURIComponent(path.slice("/api/org/groups/".length, -"/sop/plan".length));
+    const body = await readBody(req);
+    requireUnlock(body);
+    const group = listOrgGroups().find((g) => g.id === groupId);
+    if (!group) throw Object.assign(new Error("群组不存在"), { status: 404 });
+    const result = await planDynamicRun(group, String(body.goal || ""), {
+      chatId: String(body.chatId || MAIN_CHAT_ID),
+      provider: String(body.provider || ""), modelId: String(body.modelId || ""),
+    });
+    return send(res, 200, result);
+  }
+  // AI 编排设置：敏感操作需确认（默认开）/ 每日编排次数上限
+  if (path === "/api/org/sop/plan-settings" && method === "GET") {
+    return send(res, 200, { ok: true, ...readDynamicPlanSettings() });
+  }
+  if (path === "/api/org/sop/plan-settings" && method === "PUT") {
+    const body = await readBody(req);
+    requireUnlock(body);
+    if (typeof body.confirmSensitive !== "boolean") throw Object.assign(new Error("confirmSensitive 需为布尔值"), { status: 400 });
+    const limit = Number(body.dailyLimit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw Object.assign(new Error("每日上限需在 1-200 之间"), { status: 400 });
+    writeDynamicPlanSettings({ confirmSensitive: body.confirmSensitive, dailyLimit: limit });
+    return send(res, 200, { ok: true, ...readDynamicPlanSettings() });
+  }
   if (path.startsWith("/api/org/groups/") && path.endsWith("/sop") && method === "POST") {
     const groupId = decodeURIComponent(path.slice("/api/org/groups/".length, -"/sop".length));
     const body = await readBody(req);
@@ -5861,11 +6742,36 @@ async function handleApi(req, res, url) {
     const action = String(body.action || "start").toLowerCase();
     let run;
     if (action === "start") {
-      run = startSopRun(group, String(body.templateId || ""), String(body.goal || ""), { sourceMsgId: body.sourceMsgId || "", chatId });
+      if (body.mode === "dynamic") {
+        // 折中闸门：设置项开启且计划命中敏感操作时，必须显式确认才派活
+        const employees = listOrgEmployees().filter((x) => x.status !== "archived");
+        const risk = assessPlanRisk(body.plan?.steps, employees);
+        const cfg = readDynamicPlanSettings();
+        if (cfg.confirmSensitive && risk.risky && body.confirmed !== true)
+          throw Object.assign(new Error(`计划含敏感操作，需确认后启动：${risk.reasons.join("；")}`), { status: 409, risk });
+        run = startDynamicRun(group, body.plan, {
+          chatId, plannedBy: String(body.plannedBy || "manual"), sourceMsgId: body.sourceMsgId || "",
+        });
+      } else {
+        run = startSopRun(group, String(body.templateId || ""), String(body.goal || ""), { sourceMsgId: body.sourceMsgId || "", chatId });
+      }
     } else {
       run = controlSopRun(groupId, action, { runId: String(body.runId || ""), chatId });
     }
     return send(res, 200, { ok: true, run, runs: getActiveSopRuns(groupId, chatId), note: `SOP ${action} 已执行` });
+  }
+  // 群 SOP：基于历史执行记录发起「调整重跑」——原记录保留，新流程从选定阶段继续
+  if (path.startsWith("/api/org/groups/") && path.endsWith("/sop/revise") && method === "POST") {
+    const groupId = decodeURIComponent(path.slice("/api/org/groups/".length, -"/sop/revise".length));
+    const body = await readBody(req);
+    requireUnlock(body);
+    const group = listOrgGroups().find((g) => g.id === groupId);
+    if (!group) throw Object.assign(new Error("群组不存在"), { status: 404 });
+    const chatId = String(body.chatId || MAIN_CHAT_ID);
+    const run = reviseSopRun(group, {
+      chatId, runId: String(body.runId || ""), fromStep: body.fromStep, note: String(body.note || ""),
+    });
+    return send(res, 200, { ok: true, run, runs: getActiveSopRuns(groupId, chatId), note: "已发起调整重跑" });
   }
   // 群 SOP：历史运行记录（可按会话筛选）
   if (path.startsWith("/api/org/groups/") && path.endsWith("/sop/history") && method === "GET") {
@@ -6023,8 +6929,17 @@ async function handleApi(req, res, url) {
     const triggers = listOrgTriggers();
     const idx = triggers.findIndex((t) => t.id === String(body.id || ""));
     const intervalMin = Number(body.intervalMin);
-    if (body.type === "interval" && (!Number.isFinite(intervalMin) || intervalMin < 1))
-      throw Object.assign(new Error("间隔触发需填写 ≥1 的分钟数"), { status: 400 });
+    const type = ["interval", "window", "cron", "once"].includes(body.type) ? body.type : "interval";
+    if ((type === "interval" || type === "window") && (!Number.isFinite(intervalMin) || intervalMin < 1))
+      throw Object.assign(new Error("按间隔与按时间段都需填写 ≥1 的分钟数"), { status: 400 });
+    const days = Array.isArray(body.days)
+      ? [...new Set(body.days.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort((a, b) => a - b)
+      : [];
+    const timeOk = (v) => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(v || ""));
+    const startTime = timeOk(body.startTime) ? String(body.startTime) : "09:00";
+    const endTime = timeOk(body.endTime) ? String(body.endTime) : "18:00";
+    if (type === "window" && startTime >= endTime)
+      throw Object.assign(new Error("结束时间需晚于开始时间"), { status: 400 });
     const trigger = {
       id: idx >= 0 ? triggers[idx].id : genId("trg"),
       name: String(body.name || "").trim() || "未命名自主工作",
@@ -6033,8 +6948,11 @@ async function handleApi(req, res, url) {
       prompt: String(body.prompt || "").slice(0, 8000),
       model: String(body.model || "").trim(),
       dispatchModel: String(body.dispatchModel || "").trim(),
-      type: ["interval", "cron", "once"].includes(body.type) ? body.type : "interval",
+      type,
       intervalMin: Number.isFinite(intervalMin) && intervalMin >= 1 ? intervalMin : 60,
+      days,
+      startTime,
+      endTime,
       cron: String(body.cron || "").trim(),
       maxRuns: Number(body.maxRuns) > 0 ? Number(body.maxRuns) : 0,
       runCount: idx >= 0 ? triggers[idx].runCount : 0,
@@ -6184,21 +7102,13 @@ async function handleApi(req, res, url) {
 
   // 服务级休眠：关闭 Pi 子进程 + 暂停调度器，保留 HTTP 壳供前端唤醒
   if (path === "/api/hibernate" && method === "POST") {
-    if (!hibernating) {
-      hibernating = true;
-      pauseSchedulers();
-      console.log("[hibernation] 已进入休眠：Pi 子进程与调度器已释放");
-    }
+    enterHibernation("手动");
     return send(res, 200, { ok: true, hibernating: true, note: "已休眠，Pi 资源已释放" });
   }
 
   // 结束休眠：恢复调度器，Pi 子进程按会话懒重建
   if (path === "/api/wake" && method === "POST") {
-    if (hibernating) {
-      hibernating = false;
-      resumeSchedulers();
-      console.log("[hibernation] 已唤醒：调度器恢复，Pi 子进程将按需重建");
-    }
+    exitHibernation("手动");
     return send(res, 200, { ok: true, hibernating: false, note: "已唤醒，服务恢复" });
   }
 
@@ -6253,10 +7163,11 @@ server.listen(PORT, "127.0.0.1", () => {
   console.log(`实时聊天：Pi RPC 子进程按会话懒启动，空闲 10 分钟自动回收。`);
   console.log(`数字员工：任务执行引擎 + 自主工作调度器已启动。`);
   const retention = readRetentionConfig();
-  console.log(`会话自动清理：${retention.enabled ? `${retention.days} 天未更新且不在最近 ${retention.minKeep} 条内` : "未开启"}。`);
+  console.log(`会话自动清理：${retention.enabled ? `${retention.days} 天未更新且不在最近 ${retention.minKeep} 条内` : "未开启"}${retention.enabled && retention.autoEnabled ? `；自主任务会话 ${retention.autoDays} 天` : ""}。`);
   refreshUsdCnyRate().catch(() => {});
   setInterval(() => { refreshUsdCnyRate().catch(() => {}); }, FX_TTL_MS).unref?.();
   schedTimers.push(startTriggerScheduler(), startRetentionScheduler());
+  startLidHibernateWatcher();
   reconcileSopRunsOnBoot();
 });
 

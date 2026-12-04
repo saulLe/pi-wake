@@ -112,6 +112,7 @@
         <button class="nav-item" data-tab="collab"><svg class="icon"><use href="#i-activity"/></svg><span>协作中心</span></button>
         <button class="nav-item" data-tab="autonomous"><svg class="icon"><use href="#i-zap"/></svg><span>自主工作</span></button>
         <button class="nav-item" data-tab="knowledge"><svg class="icon"><use href="#i-database"/></svg><span>知识库</span></button>
+        <button class="nav-item" data-tab="datasources"><svg class="icon"><use href="#i-plug"/></svg><span>数据源管理</span></button>
         <button class="nav-item" data-tab="memoryCenter"><svg class="icon"><use href="#i-sparkle"/></svg><span>记忆中心</span><span class="nav-badge hidden" id="memNavBadge">0</span></button>
       </div>
       <div class="nav-section">
@@ -434,10 +435,12 @@
         <div class="modal-card gc-card" id="groupChatCard">
           <div class="gc-head">
             <span class="gc-head-icon"><svg class="icon"><use href="#i-users"/></svg></span>
-            <div class="gc-head-title"><h2 id="gcTitle">群聊</h2><p id="gcMeta">—</p></div>
+            <div class="gc-head-title" title="点击查看群信息"><h2 id="gcTitle" onclick="openGroupInfo()">群聊</h2><p id="gcMeta" onclick="openGroupInfo()">—</p></div>
             <div class="gc-head-members" id="gcMembers"></div>
+            <button class="icon-btn gc-info-btn" id="gcInfoBtn" onclick="openGroupInfo()" title="查看 / 编辑群信息" aria-label="查看群信息"><svg class="icon"><use href="#i-info"/></svg></button>
             <button class="icon-btn gc-model-btn" id="gcModelBtn" onclick="openChatModelModal()" title="成员模型设置（会话级）" aria-label="成员模型设置"><svg class="icon"><use href="#i-sliders"/></svg></button>
-            <button class="icon-btn gc-files-btn" id="gcFilesBtn" onclick="gcToggleFiles(event)" title="查看本群任务产出文件（只读）" aria-label="任务产出文件"><svg class="icon"><use href="#i-folder"/></svg></button>
+            <button class="icon-btn gc-history-btn gc-label-btn" id="gcHistoryBtn" onclick="gcOpenSide('history')" title="执行记录（查看历史 SOP 运行与员工执行步骤）" aria-label="执行记录"><svg class="icon"><use href="#i-activity"/></svg><span>执行记录</span></button>
+            <button class="icon-btn gc-files-btn gc-label-btn" id="gcFilesBtn" onclick="gcOpenSide('artifacts')" title="产物（本群流程产出文件）" aria-label="产物"><svg class="icon"><use href="#i-folder"/></svg><span>产物</span></button>
             <label class="chat-summary-toggle gc-summary-toggle" title="开启后每条员工回应会额外调用模型生成精简结论（消耗 token）"><input type="checkbox" id="gcSummaryToggle" onchange="gcToggleSummary()"><span>精简总结</span></label>
             <button class="icon-btn" onclick="closeGroupChat()" title="关闭（Esc）" aria-label="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
           </div>
@@ -459,19 +462,49 @@
               <div class="chat-files-view" id="gcFilesView"><div class="chat-files-empty">选择左侧文件预览</div></div>
             </div>
           </div>
+          <!-- 流程工作台迷你条：常驻一行，点开右侧抽屉，不占聊天区高度 -->
+          <button type="button" class="gc-sop-mini" id="gcSopMini" onclick="gcSopToggle()" title="展开流程工作台">
+            <span class="gc-sop-mini-icon"><svg class="icon"><use href="#i-layers"/></svg></span>
+            <span class="gc-sop-mini-label">流程工作台</span>
+            <span class="gc-sop-mini-summary" id="gcSopMiniSummary">未启用 SOP · 点击展开</span>
+            <span class="gc-sop-mini-prog" id="gcSopMiniProg"></span>
+            <svg class="icon gc-sop-mini-arrow"><use href="#i-chevron"/></svg>
+          </button>
+          <!-- 抽屉遮罩：点聊天区任意处收起 -->
+          <div class="gc-sop-scrim hidden" id="gcSopScrim" onclick="gcSopToggle()"></div>
           <div class="gc-sop" id="gcSopPanel">
+            <div class="gc-sop-ribbon">
+              <span class="gc-sop-ribbon-title"><svg class="icon"><use href="#i-layers"/></svg>流程工作台</span>
+              <span class="gc-sop-ribbon-note">自动执行状态 · 非聊天消息</span>
+              <button class="gc-sop-history-btn" onclick="gcOpenSide('history')" title="查看本群全部历史执行记录" aria-label="查看历史执行记录"><svg class="icon"><use href="#i-activity"/></svg><span>查看历史</span></button>
+              <button class="icon-btn gc-sop-close" onclick="gcSopToggle()" title="收起工作台" aria-label="收起流程工作台"><svg class="icon"><use href="#i-x"/></svg></button>
+            </div>
             <div class="gc-sop-tabs" id="gcSopTabs"></div>
             <div class="gc-sop-bar">
               <span class="gc-sop-icon"><svg class="icon"><use href="#i-layers"/></svg></span>
               <div class="gc-sop-meta"><b id="gcSopName">未启用 SOP</b><span id="gcSopDesc">按标准流程推进群内协作</span></div>
               <div class="gc-sop-progress" id="gcSopProgress"></div>
               <div class="gc-sop-actions" id="gcSopActions"></div>
-              <button class="icon-btn gc-sop-toggle" id="gcSopToggleBtn" onclick="gcSopToggle()" title="展开/收起流程" aria-label="展开/收起流程"><svg class="icon"><use href="#i-chevron"/></svg></button>
             </div>
             <div class="gc-sop-body" id="gcSopBody">
               <div class="gc-sop-steps" id="gcSopSteps"></div>
               <div class="gc-sop-detail" id="gcSopDetail"></div>
+              <div class="gc-sop-trace" id="gcSopTrace"></div>
             </div>
+          </div>
+          <!-- 执行记录 / 产物：右侧抽屉（子会话与产物的独立视图，不占会话列表） -->
+          <div class="gc-side-scrim hidden" id="gcSideScrim" onclick="gcCloseSide()"></div>
+          <div class="gc-side" id="gcSidePanel">
+            <div class="gc-side-ribbon">
+              <span class="gc-side-title"><svg class="icon"><use href="#i-activity"/></svg><span id="gcSideTitle">执行记录</span></span>
+              <span class="gc-side-sub" id="gcSideSub">员工会话与执行步骤 · 只读</span>
+              <button class="icon-btn gc-side-close" onclick="gcCloseSide()" title="收起" aria-label="收起"><svg class="icon"><use href="#i-x"/></svg></button>
+            </div>
+            <div class="gc-side-tabs" id="gcSideTabs">
+              <button class="gc-side-tab active" data-tab="history" onclick="gcSwitchSide('history')">执行记录</button>
+              <button class="gc-side-tab" data-tab="artifacts" onclick="gcSwitchSide('artifacts')">产物</button>
+            </div>
+            <div class="gc-side-body" id="gcSideBody"></div>
           </div>
           <div class="gc-messages" id="gcMessages">
             <div class="gc-welcome"><svg class="icon"><use href="#i-sparkle"/></svg><p>加载群聊记录…</p></div>
@@ -484,6 +517,24 @@
             <div class="gc-hint"><svg class="icon"><use href="#i-info"/></svg><span id="gcHint">@ 成员唤醒执行 · # 引用会话 · 输入 /sop start 启动流程</span></div>
           </div>
         </div>
+        </div>
+      </div>
+
+      <!-- 群信息：查看 / 编辑团队 -->
+      <div id="groupInfoModal" class="modal hidden gi-modal" role="dialog" aria-label="群信息">
+        <div class="modal-backdrop" onclick="closeGroupInfo()"></div>
+        <div class="modal-card gi-card">
+          <div class="modal-head">
+            <span class="modal-head-icon"><svg class="icon"><use href="#i-users"/></svg></span>
+            <div><h2>群信息</h2><p>团队资料、成员与协作配置</p></div>
+            <button class="icon-btn" onclick="closeGroupInfo()" title="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+          </div>
+          <div class="modal-body gi-body" id="giBody"></div>
+          <div class="modal-foot">
+            <span class="modal-foot-hint"><svg class="icon"><use href="#i-info"/></svg> 群信息保存在本机组织配置中</span>
+            <button class="btn" onclick="closeGroupInfo()">关闭</button>
+            <button class="btn primary" onclick="editGroupFromInfo()"><svg class="icon"><use href="#i-edit"/></svg>编辑团队</button>
+          </div>
         </div>
       </div>
 
@@ -518,14 +569,29 @@
             <button class="icon-btn" onclick="closeSopStart()" title="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
           </div>
           <div class="modal-body">
-            <div class="form-row"><label>流程模板 <b>*</b></label><div class="sop-tpl-list" id="sopTemplateList"></div></div>
-            <div class="form-row"><label>本次目标 <span class="label-hint">选填 · 留空自动取群内最近发言</span></label><textarea id="sopGoalInput" rows="3" placeholder="自动带入群内最近一条发言；可直接修改，留空也能启动"></textarea></div>
+            <div class="sop-mode-tabs" id="sopModeTabs">
+              <button type="button" class="sop-mode-tab active" data-mode="template" onclick="switchSopMode('template')"><svg class="icon"><use href="#i-layers"/></svg>选择模板</button>
+              <button type="button" class="sop-mode-tab" data-mode="plan" onclick="switchSopMode('plan')"><svg class="icon"><use href="#i-zap"/></svg>AI 智能编排</button>
+            </div>
+            <div id="sopTemplatePane">
+              <div class="form-row"><label>流程模板 <b>*</b></label><div class="sop-tpl-list" id="sopTemplateList"></div></div>
+            </div>
+            <div id="sopPlanPane" class="hidden">
+              <div class="form-row"><label>本次目标 <b>*</b></label><textarea id="planGoalInput" rows="3" placeholder="一句话描述要让 AI 团队完成的目标，例如：梳理本周用户反馈并给出下轮迭代建议"></textarea></div>
+              <div class="plan-toolbar">
+                <button type="button" class="btn" id="planGenBtn" onclick="generatePlan()"><svg class="icon"><use href="#i-zap"/></svg>生成计划</button>
+                <label class="plan-model-pick">编排模型 <select id="planModelSelect" title="仅用于拆解计划，不参与任务执行"><option value="">系统默认</option></select></label>
+                <span class="plan-toolbar-hint" id="planCostHint">生成后默认直接启动；含敏感操作的步骤需你确认</span>
+              </div>
+              <div class="plan-preview" id="planPreview"><div class="plan-empty">填写目标后点「生成计划」，AI 会拆解阶段并匹配员工</div></div>
+            </div>
+            <div class="form-row" id="sopGoalRow"><label>本次目标 <span class="label-hint">选填 · 留空自动取群内最近发言</span></label><textarea id="sopGoalInput" rows="3" placeholder="自动带入群内最近一条发言；可直接修改，留空也能启动"></textarea></div>
             <div class="sop-preview" id="sopPreview"></div>
           </div>
           <div class="modal-foot">
-            <span class="modal-foot-hint"><svg class="icon"><use href="#i-shield"/></svg> 每阶段完成后自动流转</span>
+            <span class="modal-foot-hint" id="sopFootHint"><svg class="icon"><use href="#i-shield"/></svg> 每阶段完成后自动流转</span>
             <button class="btn" onclick="closeSopStart()">取消</button>
-            <button class="btn primary" onclick="confirmSopStart()"><svg class="icon"><use href="#i-zap"/></svg>启动流程</button>
+            <button class="btn primary" id="sopStartBtn" onclick="confirmSopStart()"><svg class="icon"><use href="#i-zap"/></svg>启动流程</button>
           </div>
         </div>
       </div>
@@ -598,7 +664,7 @@
       <!-- 自主工作 -->
       <section class="view" id="view-autonomous">
         <div class="view-head">
-          <div><h1>自主工作</h1><p>把稳定的工作固化为定时任务：按间隔自动唤醒员工开工，可设最大次数与启停。</p></div>
+          <div><h1>自主工作</h1><p>把稳定的工作固化为定时任务：按间隔或指定周几 / 时段自动唤醒员工开工，可设最大次数与启停。</p></div>
           <div class="head-actions">
             <button class="btn" onclick="loadTriggers()"><svg class="icon"><use href="#i-refresh"/></svg>刷新</button>
             <button class="btn primary" onclick="openTriggerModal()"><svg class="icon"><use href="#i-plus"/></svg>新建自主工作</button>
@@ -638,6 +704,21 @@
           </div>
         </div>
         <div class="knowledge-grid" id="knowledgeGrid"><div class="skeleton-line" style="margin:18px"></div></div>
+      </section>
+
+      <!-- 数据源管理：数据库网关（只读查询 + 审核 + 审计） -->
+      <section class="view" id="view-datasources">
+        <div class="view-head">
+          <div><h1>数据源管理</h1><p>员工任务通过 MCP 工具查库，连接凭据只保存在服务端。数据源需逐条审核，生产库需在审核时显式放行。</p></div>
+          <div class="head-actions">
+            <button class="btn" onclick="loadDataSources()"><svg class="icon"><use href="#i-refresh"/></svg>刷新</button>
+            <button class="btn" onclick="openDbAudit()"><svg class="icon"><use href="#i-activity"/></svg>查询审计</button>
+            <button class="btn primary" onclick="openDataSourceModal()"><svg class="icon"><use href="#i-plus"/></svg>新增数据源</button>
+          </div>
+        </div>
+        <div class="ds-banner"><svg class="icon"><use href="#i-shield"/></svg><span><b>安全边界：</b>只允许单条只读 SQL；生产库默认禁止查询；连接串与密码不进员工上下文、不写审计、不返回前端。被拒绝的查询也会留痕。</span></div>
+        <div class="ds-drivers" id="dsDrivers"><div class="skeleton-line" style="margin:10px"></div></div>
+        <div class="ds-list" id="dsList"><div class="skeleton-line" style="margin:18px"></div></div>
       </section>
 
       <!-- 记忆中心：全局查看所有员工记忆 -->
@@ -713,10 +794,18 @@
                   <option value="10">10 条</option><option value="20">20 条</option>
                 </select>
               </label>
+              <label class="retention-toggle"><input type="checkbox" id="retentionAutoEnabled"/> 自主任务单独设置</label>
+              <label class="retention-field" id="retentionAutoField">自主任务保留
+                <select id="retentionAutoDays">
+                  <option value="1">1 天</option><option value="3">3 天</option>
+                  <option value="7">7 天</option><option value="14">14 天</option>
+                  <option value="30">30 天</option>
+                </select>
+              </label>
               <button class="btn primary btn-sm" id="saveRetentionBtn" onclick="saveRetention()"><svg class="icon"><use href="#i-save"/></svg>保存策略</button>
               <button class="btn danger btn-sm" id="runRetentionBtn" onclick="openRetentionConfirm()"><svg class="icon"><use href="#i-trash"/></svg>立即清理</button>
             </div>
-            <p class="form-hint">按会话文件最后更新时间判断。管家会话、正在对话的会话和最近 N 条永不清理。启用后服务每 6 小时自动检查一次；清理会直接删除文件以真正释放空间，不可恢复。</p>
+            <p class="form-hint">按会话文件最后更新时间判断。管家会话、正在对话的会话和最近 N 条永不清理。开启「自主任务单独设置」后，由定时任务发起的会话按独立天数清理（如只留 1 天），其余会话仍按上面的天数。启用后服务每 6 小时自动检查一次；清理会直接删除文件以真正释放空间，不可恢复。</p>
             <div id="retentionCandidates" class="retention-list"></div>
             <div id="retentionLastRun" class="retention-last"></div>
           </div>
@@ -1279,7 +1368,11 @@
           <div class="form-row">
             <label>模型 <b>*</b><span id="modelSelectHint">先选 Provider，再从列表挑选</span></label>
             <select id="mf-modelSelect" onchange="onModelSelect()"><option value="">— 先选择 Provider —</option></select>
-            <button type="button" class="inline-link" id="manualModelBtn" onclick="toggleModelManual()">手动输入模型 ID</button>
+            <div class="model-tools">
+              <button type="button" class="inline-link" id="fetchRemoteBtn" onclick="fetchRemoteModels()"><svg class="icon"><use href="#i-refresh"/></svg> 从厂商拉取最新模型</button>
+              <button type="button" class="inline-link" id="manualModelBtn" onclick="toggleModelManual()">手动输入模型 ID</button>
+            </div>
+            <div class="model-fetch-hint" id="modelFetchHint"></div>
             <input id="mf-modelId" class="hidden" placeholder="qwen2.5-coder:7b" autocomplete="off">
           </div>
           <div class="form-row">
@@ -1355,6 +1448,122 @@
   </div>
 </div>
 
+<!-- ===== SOP 产物预览弹窗 ===== -->
+<div id="artifactModal" class="modal hidden">
+  <div class="modal-backdrop" onclick="closeArtifactModal()"></div>
+  <div class="modal-card modal-wide artifact-card">
+    <div class="modal-head">
+      <span class="modal-head-icon"><svg class="icon"><use href="#i-file"/></svg></span>
+      <div><h2 id="artifactTitle">产物预览</h2><p id="artifactMeta">—</p></div>
+      <button class="icon-btn" onclick="closeArtifactModal()" title="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body artifact-body" id="artifactBody"></div>
+    <div class="modal-foot">
+      <span class="modal-foot-hint" id="artifactHint">只读预览 · 文件位于员工工作区</span>
+      <button class="btn" onclick="closeArtifactModal()">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 数据源编辑弹窗 ===== -->
+<div id="dataSourceModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="数据源配置">
+  <div class="modal-backdrop" onclick="closeDataSourceModal()"></div>
+  <div class="modal-card modal-wide ds-modal">
+    <div class="modal-head">
+      <span class="modal-head-icon"><svg class="icon"><use href="#i-database"/></svg></span>
+      <div><h2 id="dsModalTitle">新增数据源</h2><p id="dsModalSub">配置保存后状态为「待审核」，审核通过才允许查询</p></div>
+      <button class="icon-btn" onclick="closeDataSourceModal()" title="关闭" aria-label="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body ds-modal-body">
+      <input type="hidden" id="dsId">
+      <div class="form-row"><label>名称</label><input type="text" id="dsName" maxlength="80" placeholder="例如：订单库（只读）"></div>
+      <div class="form-row ds-row-2">
+        <div><label>类型</label><select id="dsType" onchange="dsOnTypeChange()"><option value="sqlite">SQLite</option><option value="clickhouse">ClickHouse</option><option value="mysql">MySQL</option><option value="postgres">PostgreSQL</option></select></div>
+        <div><label>环境</label><select id="dsEnv"><option value="dev">开发 dev</option><option value="test">测试 test</option><option value="prod">生产 prod</option></select></div>
+      </div>
+      <div class="ds-conn" id="dsConn"></div>
+      <div class="form-row"><label>白名单表（逗号分隔，留空=不限；生产库强烈建议填写）</label><input type="text" id="dsTables" maxlength="500" placeholder="orders, products, users"></div>
+      <div class="form-row ds-row-2">
+        <div><label>最多返回行数</label><input type="number" id="dsMaxRows" value="1000" min="1" max="10000"></div>
+        <div><label>查询超时（毫秒）</label><input type="number" id="dsTimeout" value="30000" min="1000" max="120000"></div>
+      </div>
+      <div class="form-row"><label>说明</label><input type="text" id="dsDesc" maxlength="300" placeholder="用途、负责人、注意事项"></div>
+      <div class="form-row ds-row-2">
+        <label class="ds-notify-label"><input type="checkbox" id="dsNotify" checked> 显示 SQL 执行监控通知</label>
+        <div><label>浮动显示秒数</label><input type="number" id="dsNotifySeconds" value="10" min="1" max="300" step="1"></div>
+      </div>
+      <span class="ds-form-tip" style="display:block;margin-top:2px">开启后，此库的查询会在右侧浮动显示执行情况；默认显示 10 秒，可在卡片上单独调整（1-300 秒）。非法 SQL 会额外进入消息中心，关闭则完全不提示。</span>
+      <p class="ds-form-tip"><svg class="icon"><use href="#i-info"/></svg>密码建议用环境变量引用（如 PI_PROD_DB_PASSWORD），不要把明文写进配置。修改连接信息后会自动回到待审核。</p>
+    </div>
+    <div class="modal-foot">
+      <span class="modal-foot-hint">保存前自动备份配置</span>
+      <div class="revise-actions"><button class="btn" onclick="closeDataSourceModal()">取消</button><button class="btn primary" id="dsSaveBtn" onclick="submitDataSource()">保存</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 数据源查询测试弹窗 ===== -->
+<div id="dbQueryModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="查询测试">
+  <div class="modal-backdrop" onclick="closeDbQuery()"></div>
+  <div class="modal-card modal-wide dbq-modal">
+    <div class="modal-head">
+      <span class="modal-head-icon"><svg class="icon"><use href="#i-terminal"/></svg></span>
+      <div><h2 id="dbqTitle">查询测试</h2><p id="dbqSub">只读查询 · 结果最多 1000 行 · 每次查询都会记入审计</p></div>
+      <button class="icon-btn" onclick="closeDbQuery()" title="关闭" aria-label="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body dbq-body">
+      <textarea id="dbqSql" rows="5" spellcheck="false" placeholder="SELECT * FROM orders LIMIT 20"></textarea>
+      <div class="dbq-bar"><span id="dbqMeta">—</span><button class="btn primary" id="dbqRun" onclick="runDbQuery()">执行查询</button></div>
+      <div class="dbq-result" id="dbqResult"><div class="chat-files-empty">输入只读 SQL 后点「执行查询」</div></div>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 查询审计弹窗 ===== -->
+<div id="dbAuditModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="查询审计">
+  <div class="modal-backdrop" onclick="closeDbAudit()"></div>
+  <div class="modal-card modal-wide dba-modal">
+    <div class="modal-head">
+      <span class="modal-head-icon"><svg class="icon"><use href="#i-activity"/></svg></span>
+      <div><h2>查询审计</h2><p>最近 200 条：审核、查询成功与失败（含被拒绝的越权尝试）</p></div>
+      <button class="icon-btn" onclick="closeDbAudit()" title="关闭" aria-label="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body dba-body" id="dbaBody">加载中…</div>
+    <div class="modal-foot"><span class="modal-foot-hint">审计日志：admin/db-query-audit.jsonl</span><button class="btn" onclick="closeDbAudit()">关闭</button></div>
+  </div>
+</div>
+
+<!-- ===== SOP 调整重跑弹窗：基于历史执行结果让员工继续修改 ===== -->
+<div id="sopReviseModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="继续调整">
+  <div class="modal-backdrop" onclick="closeSopRevise()"></div>
+  <div class="modal-card revise-card">
+    <div class="modal-head">
+      <span class="modal-head-icon"><svg class="icon"><use href="#i-refresh"/></svg></span>
+      <div><h2>让员工继续调整</h2><p id="sopReviseSub">基于历史执行结果发起一次调整重跑</p></div>
+      <button class="icon-btn" onclick="closeSopRevise()" title="关闭" aria-label="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body revise-body">
+      <div class="revise-base" id="sopReviseBase"></div>
+      <label class="revise-field">
+        <span>从哪个阶段开始</span>
+        <select id="sopReviseFrom"></select>
+      </label>
+      <label class="revise-field">
+        <span>调整要求 <em>必填</em></span>
+        <textarea id="sopReviseNote" rows="4" maxlength="1000" placeholder="例如：第二版把价格区间改成 9.20-9.40，并补充风险提示…"></textarea>
+      </label>
+      <p class="revise-tip">原执行记录会保留；员工会收到上一轮结论摘要和你的要求，从所选阶段继续修改，后续阶段依次重跑。</p>
+    </div>
+    <div class="modal-foot">
+      <span class="modal-foot-hint">不会改动原执行记录</span>
+      <div class="revise-actions">
+        <button class="btn" onclick="closeSopRevise()">取消</button>
+        <button class="btn primary" id="sopReviseOk" onclick="submitSopRevise()">发起调整重跑</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- ===== 任务会话弹窗（复用会话中心聊天面板） ===== -->
 <div id="sessionViewModal" class="modal hidden">
   <div class="modal-backdrop" onclick="closeTaskSessionModal()"></div>
@@ -1401,18 +1610,34 @@
   <div class="modal-card">
     <div class="modal-head">
       <span class="modal-head-icon"><svg class="icon"><use href="#i-briefcase"/></svg></span>
-      <div><h2 id="groupModalTitle">新建团队</h2><p>把互补的员工组成一个协作团队</p></div>
+      <div><h2 id="groupModalTitle">新建团队</h2><p id="groupModalSub">把互补的员工组成一个协作团队</p></div>
       <button class="icon-btn" onclick="closeGroupModal()" title="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
     </div>
-    <div class="modal-body">
+    <div class="modal-body gm-body">
       <input type="hidden" id="groupId">
-      <div class="form-row"><label>团队名称 <b>*</b></label><input id="groupName" placeholder="例如：产品研发组"></div>
-      <div class="form-row"><label>职责说明</label><textarea id="groupDesc" rows="2" placeholder="这个团队负责什么"></textarea></div>
-      <div class="form-row"><label>Leader</label><select id="groupLeader"><option value="">不指定</option></select></div>
-      <div class="form-row"><label>成员（可多选）<span class="member-check-actions"><button type="button" onclick="toggleAllGroupMembers(true)">全选</button><button type="button" onclick="toggleAllGroupMembers(false)">清空</button></span></label><div id="groupMembers" class="member-check-list"></div></div>
-      <div class="form-row"><label>成员模型覆盖<span>团队级 · 低于会话、高于员工；留空跟随员工</span></label><div id="gm-modelOverrides" class="mo-matrix"></div></div>
-      <div class="form-row"><label>团队专属技能<span>叠加到成员的技能，仅在群聊/SOP 场景生效</span></label><div id="gm-skills" class="chip-picker"></div></div>
-      <div class="form-row"><label>团队工作流<span>团队级 SOP 模板</span></label><div id="gm-workflows" class="chip-picker"></div></div>
+      <div class="gm-tabs" role="tablist">
+        <button type="button" class="gm-tab active" data-pane="basic" onclick="gmSwitchTab('basic')"><svg class="icon"><use href="#i-briefcase"/></svg>基础信息</button>
+        <button type="button" class="gm-tab" data-pane="members" onclick="gmSwitchTab('members')"><svg class="icon"><use href="#i-users"/></svg>成员与模型<span class="gm-tab-count" id="gmMemberCount"></span></button>
+        <button type="button" class="gm-tab" data-pane="ability" onclick="gmSwitchTab('ability')"><svg class="icon"><use href="#i-sparkle"/></svg>技能与流程</button>
+      </div>
+      <div class="gm-pane active" id="gmPaneBasic">
+        <div class="gm-pane-head"><b>团队身份</b><span>用于会话归属、群聊与派活时展示</span></div>
+        <div class="form-grid">
+          <div class="form-row"><label>团队名称 <b>*</b></label><input id="groupName" placeholder="例如：产品研发组"></div>
+          <div class="form-row"><label>Leader<span>群聊中的默认负责人</span></label><select id="groupLeader"><option value="">不指定</option></select></div>
+        </div>
+        <div class="form-row"><label>职责说明<span>一句话说明这个团队负责什么</span></label><textarea id="groupDesc" rows="3" placeholder="例如：负责 SaaS 产品开发、Bug 修复与版本验收"></textarea></div>
+      </div>
+      <div class="gm-pane" id="gmPaneMembers">
+        <div class="gm-pane-head"><b>成员与模型</b><span>成员决定谁能被 @ 唤醒；模型覆盖只影响后续派活</span></div>
+        <div class="form-row"><label>成员（可多选）<span class="member-check-actions"><button type="button" onclick="toggleAllGroupMembers(true)">全选</button><button type="button" onclick="toggleAllGroupMembers(false)">清空</button></span></label><div id="groupMembers" class="member-check-list"></div></div>
+        <div class="form-row"><label>成员模型覆盖<span>留空跟随员工；优先级：会话 &gt; 团队 &gt; 员工</span></label><div id="gm-modelOverrides" class="mo-matrix"></div></div>
+      </div>
+      <div class="gm-pane" id="gmPaneAbility">
+        <div class="gm-pane-head"><b>能力配置</b><span>仅在群聊与 SOP 场景叠加到成员身上</span></div>
+        <div class="form-row"><label>团队专属技能<span>从已安装技能中选择，可多选</span></label><div id="gm-skills" class="chip-picker"></div></div>
+        <div class="form-row"><label>团队工作流<span>团队级 SOP 模板，可在群聊中启动</span></label><div id="gm-workflows" class="chip-picker"></div></div>
+      </div>
     </div>
     <div class="modal-foot">
       <span class="modal-foot-hint"><svg class="icon"><use href="#i-shield"/></svg> 保存前自动备份</span>
@@ -1446,9 +1671,10 @@
       <div class="form-section">
         <div class="form-section-title"><span>2</span>触发规则</div>
         <div class="form-grid-2">
-          <div class="form-row"><label>触发方式</label><select id="triggerType" onchange="onTriggerTypeChange()"><option value="interval">按间隔</option><option value="once">一次性</option></select></div>
-          <div class="form-row" id="triggerIntervalRow"><label>间隔（分钟）</label><input id="triggerInterval" type="number" min="1" value="60"></div>
+          <div class="form-row"><label>触发方式</label><select id="triggerType" onchange="onTriggerTypeChange()"><option value="interval">按间隔</option><option value="window">按时间段（周几 + 时段）</option><option value="once">一次性</option></select></div>
+          <div class="form-row" id="triggerIntervalRow"><label id="triggerIntervalLabel">间隔（分钟）</label><input id="triggerInterval" type="number" min="1" value="60"></div>
         </div>
+        <div class="form-row" id="triggerWindowRow" style="display:none"><label>执行星期与时间窗口<span>未选星期则每天执行；只在窗口内按上面的间隔触发</span></label><div class="trg-window"><div class="trg-days" id="triggerDays"></div><div class="trg-time-range"><input type="time" id="triggerStartTime" value="09:00"><span>至</span><input type="time" id="triggerEndTime" value="18:00"></div></div></div>
         <div class="form-row"><label>最大运行次数 <span>0 = 不限</span></label><input id="triggerMaxRuns" type="number" min="0" value="0"></div>
         <label class="checkbox-row"><input type="checkbox" id="triggerEnabled" checked><span>启用这条规则（关闭后调度器跳过）</span></label>
       </div>
@@ -1818,7 +2044,58 @@
 <div id="refPopup" class="mention-popup hidden" role="listbox" aria-label="选择要引用的会话"></div>
 
 <div id="toast" class="toast"><svg class="icon toast-icon"><use href="#i-info"/></svg><span id="toastText"></span></div>
+
+<!-- ===== SQL 执行监控：右侧浮动消息（执行中计时 / 完成自动消失 / 非法留存） ===== -->
+<div id="sqlMonitor" class="sql-mon" aria-live="polite"></div>
+
+<!-- ===== SQL 详情弹窗：完整 SQL / 执行人 / 跳会话 ===== -->
+<div id="sqlDetailModal" class="modal hidden">
+  <div class="modal-backdrop" onclick="closeSqlDetail()"></div>
+  <div class="modal-card">
+    <div class="modal-head">
+      <span class="modal-head-icon"><svg class="icon"><use href="#i-terminal"/></svg></span>
+      <div><h2 id="sqlDetailTitle">SQL 执行详情</h2><p id="sqlDetailSub">—</p></div>
+      <button class="icon-btn" onclick="closeSqlDetail()" title="关闭"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <div class="sql-detail-meta" id="sqlDetailMeta"></div>
+      <div class="sql-detail-label">完整 SQL</div>
+      <pre id="sqlDetailSql" class="sql-detail-sql"></pre>
+      <div id="sqlDetailError" class="sql-detail-error hidden"></div>
+    </div>
+    <div class="modal-foot">
+      <span class="modal-foot-hint">浮动卡片会折叠长 SQL，这里展示完整内容</span>
+      <div class="revise-actions"><button class="btn" onclick="closeSqlDetail()">关闭</button><button class="btn primary hidden" id="sqlDetailJump">跳转会话</button></div>
+    </div>
+  </div>
+</div>
 <script src="/app.js"></script>
+<script>
+// 前端版本戳：与 sw.js 的 CACHE 版本保持一致。
+// 检测到旧版本残留时，自动清掉旧 SW 与旧缓存并重载一次，避免 PWA 窗口卡在旧前端。
+(function () {
+  var FRONT_VER = "v70";
+  var KEY = "pi-admin-front-ver";
+  try {
+    if (localStorage.getItem(KEY) === FRONT_VER) return;
+    localStorage.setItem(KEY, FRONT_VER);
+    var jobs = [];
+    if ("caches" in window) jobs.push(caches.keys().then(function (keys) {
+      return Promise.all(keys.filter(function (k) {
+        return k.indexOf("pi-admin-shell-") === 0 && k !== "pi-admin-shell-" + FRONT_VER;
+      }).map(function (k) { return caches.delete(k); }));
+    }));
+    if ("serviceWorker" in navigator) jobs.push(navigator.serviceWorker.getRegistrations().then(function (regs) {
+      return Promise.all(regs.map(function (r) { return r.unregister(); }));
+    }));
+    if (!jobs.length) return;
+    // sessionStorage 防止无限重载；重载后下方注册脚本会装回新版 SW
+    if (sessionStorage.getItem("pi-admin-front-healed") === FRONT_VER) return;
+    sessionStorage.setItem("pi-admin-front-healed", FRONT_VER);
+    Promise.all(jobs).then(function () { location.reload(); }, function () { location.reload(); });
+  } catch (e) {}
+})();
+</script>
 <script>
 if ("serviceWorker" in navigator && ["localhost", "127.0.0.1"].includes(location.hostname)) {
   var hadController = !!navigator.serviceWorker.controller;

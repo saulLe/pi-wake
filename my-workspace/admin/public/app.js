@@ -119,10 +119,9 @@ function richMessage(text, opts = {}) {
   const threshold = opts.threshold || 900;
   const id = `rm-${Math.random().toString(36).slice(2, 9)}`;
   if (raw.length <= threshold) return `<div class="rt-body">${html}</div>`;
-  return `<div class="rt-collapsible" data-rm="${id}">
-    <div class="rt-body rt-clamped">${html}</div>
-    <button type="button" class="rt-expand" onclick="rtToggleExpand(this)">展开全文 ▾</button>
-  </div>`;
+  // 模板必须单行：气泡在 pre-wrap 下（流式结束前未加 rt-rendered）时，
+  // HTML 里的换行/缩进会被当成正文渲染成顶部空行。
+  return `<div class="rt-collapsible" data-rm="${id}"><div class="rt-body rt-clamped">${html}</div><button type="button" class="rt-expand" onclick="rtToggleExpand(this)">展开全文 ▾</button></div>`;
 }
 function rtToggleExpand(btn) {
   const body = btn.previousElementSibling;
@@ -215,7 +214,11 @@ async function renderSummary(bubble, text) {
   card.innerHTML = `<div class="rt-summary-head">${icon("sparkle")}<span>精简结论</span><span class="rt-summary-tag">生成中…</span></div><div class="rt-summary-body">正在生成精简结论…</div><button type="button" class="rt-orig-btn" onclick="rtToggleOrig(this)">展开原文 ▾</button>`;
   const body = bubble.querySelector(".chat-msg-body");
   if (!body) return;
+  // 重新生成：移除已有摘要卡片并恢复原文，避免重复堆叠
+  const old = body.querySelector(".rt-summary");
+  if (old) old.remove();
   const orig = body.querySelector(".chat-msg-text");
+  if (orig) orig.classList.remove("rt-orig-hidden");
   body.insertBefore(card, orig);
   // 原文默认隐藏，点「展开原文」才显示
   if (orig) orig.classList.add("rt-orig-hidden");
@@ -235,6 +238,31 @@ async function renderSummary(bubble, text) {
     // 总结失败时恢复原文、移除展开按钮，避免用户看不到内容
     if (orig) orig.classList.remove("rt-orig-hidden");
     card.querySelector(".rt-orig-btn")?.remove();
+  }
+}
+
+/** 单条消息手动精简：点消息头的「精简」按钮触发，与会话级自动开关无关 */
+async function manualSummary(btn) {
+  const wrap = btn?.closest(".chat-msg, .gc-msg");
+  if (!wrap) return;
+  const role = btn.dataset.summaryRole || "chat";
+  const text = String(wrap.dataset.rawText || "").trim();
+  if (!text) { toast("这条消息没有可精简的正文", "warn"); return; }
+  const origBtn = btn.innerHTML;
+  btn.disabled = true;
+  btn.classList.add("busy");
+  btn.innerHTML = `${icon("refresh")}精简中`;
+  try {
+    if (role === "group") await gcRenderSummary(wrap, text);
+    else await renderSummary(wrap, text);
+    btn.innerHTML = `${icon("sparkle")}重新精简`;
+    btn.title = "重新生成精简结论（会额外消耗 token）";
+  } catch (e) {
+    toast(`精简失败：${e.message}`, "err");
+    btn.innerHTML = origBtn;
+  } finally {
+    btn.disabled = false;
+    btn.classList.remove("busy");
   }
 }
 
@@ -266,7 +294,11 @@ async function gcRenderSummary(wrap, text) {
   const card = document.createElement("div");
   card.className = "rt-summary gc-summary";
   card.innerHTML = `<div class="rt-summary-head">${icon("sparkle")}<span>精简结论</span><span class="rt-summary-tag">生成中…</span></div><div class="rt-summary-body">正在生成精简结论…</div><button type="button" class="rt-orig-btn" onclick="rtToggleOrig(this)">展开原文 ▾</button>`;
+  // 重新生成：移除旧卡片并恢复原文
+  const old = body.querySelector(".rt-summary");
+  if (old) old.remove();
   const orig = body.querySelector(".gc-msg-text");
+  if (orig) orig.classList.remove("rt-orig-hidden");
   body.insertBefore(card, orig);
   if (orig) orig.classList.add("rt-orig-hidden");
   try {
@@ -1063,7 +1095,7 @@ function fmtSessionTime(ts) {
 }
 
 // ---------- 导航 ----------
-const TAB_TITLES = { overview: "概览", resources: "资源管理", skilllib: "技能库", soptpl: "SOP 模板", org: "组织概览", employees: "员工管理", groups: "团队 Group", tasks: "任务看板", collab: "协作中心", autonomous: "自主工作", knowledge: "知识库", memoryCenter: "记忆中心", settings: "设置编辑", sessions: "会话中心", models: "模型与认证" };
+const TAB_TITLES = { overview: "概览", resources: "资源管理", skilllib: "技能库", soptpl: "SOP 模板", org: "组织概览", employees: "员工管理", groups: "团队 Group", tasks: "任务看板", collab: "协作中心", autonomous: "自主工作", knowledge: "知识库", datasources: "数据源管理", memoryCenter: "记忆中心", settings: "设置编辑", sessions: "会话中心", models: "模型与认证" };
 $$(".nav-item").forEach((btn) => {
   btn.addEventListener("click", () => {
     const tab = btn.dataset.tab;
@@ -1081,6 +1113,7 @@ $$(".nav-item").forEach((btn) => {
     if (tab === "collab") loadCollab();
     if (tab === "autonomous") loadTriggers();
     if (tab === "knowledge") loadKnowledge();
+    if (tab === "datasources") loadDataSources();
     if (tab === "memoryCenter") loadMemoryCenter();
     if (tab === "sessions") loadSessions();
     if (tab === "models") loadModels();
@@ -1728,17 +1761,22 @@ function retentionFmtBytes(n) {
 async function loadRetention() {
   try {
     retentionData = await api("/api/session/retention");
-    const { cfg, candidates, expiredCount, expiredBytes, totalCount, totalBytes, recentRuns } = retentionData;
+    const { cfg, candidates, expiredCount, expiredBytes, totalCount, totalBytes, recentRuns, autoCount, autoExpiredCount } = retentionData;
     $("#retentionEnabled").checked = cfg.enabled;
     $("#retentionDays").value = String(cfg.days);
     $("#retentionMinKeep").value = String(cfg.minKeep);
+    $("#retentionAutoEnabled").checked = !!cfg.autoEnabled;
+    $("#retentionAutoDays").value = String(cfg.autoDays);
+    const autoField = $("#retentionAutoField");
+    if (autoField) autoField.style.opacity = cfg.autoEnabled ? "1" : ".45";
+    const autoNote = cfg.autoEnabled ? ` · 自主任务 ${cfg.autoDays} 天（${autoExpiredCount || 0} 条待清）` : "";
     $("#retentionSummary").textContent = cfg.enabled
-      ? `${cfg.days} 天 · 保留 ${cfg.minKeep} 条 · ${expiredCount} 条待清理`
+      ? `${cfg.days} 天 · 保留 ${cfg.minKeep} 条 · ${expiredCount} 条待清理${autoNote}`
       : `未启用 · ${totalCount} 条 / ${retentionFmtBytes(totalBytes)}`;
     const expired = candidates.filter((c) => c.expired);
     $("#retentionCandidates").innerHTML = expired.length
       ? `<div class="retention-list-head">待清理 ${expired.length} 条 · 可释放 ${retentionFmtBytes(expiredBytes)}</div>`
-        + expired.map((c) => `<div class="retention-row"><span class="retention-name" title="${esc(c.file)}">${esc(c.name)}</span><span class="retention-meta">闲置 ${c.idleDays} 天 · ${retentionFmtBytes(c.bytes)}</span></div>`).join("")
+        + expired.map((c) => `<div class="retention-row"><span class="retention-name" title="${esc(c.file)}">${c.isAuto ? '<span class="retention-tag-auto">自主</span> ' : ""}${esc(c.name)}</span><span class="retention-meta">闲置 ${c.idleDays} 天 · ${retentionFmtBytes(c.bytes)}</span></div>`).join("")
       : `<div class="retention-empty">${cfg.enabled ? "当前没有过期会话" : "自动清理未启用，暂无过期会话预览"}</div>`;
     const last = recentRuns[0];
     $("#retentionLastRun").innerHTML = last
@@ -1746,6 +1784,15 @@ async function loadRetention() {
       : "尚未执行过清理";
   } catch (e) { toast(e.message, "err"); }
 }
+
+// 自主任务开关联动天数下拉的可用性（一次绑定）
+(function bindRetentionAutoToggle() {
+  document.addEventListener("change", (e) => {
+    if (e.target?.id !== "retentionAutoEnabled") return;
+    const f = $("#retentionAutoField");
+    if (f) f.style.opacity = e.target.checked ? "1" : ".45";
+  });
+})();
 
 async function saveRetention() {
   if (!unlocked) { toast("请先在左下角解锁编辑", "err"); return; }
@@ -1757,6 +1804,8 @@ async function saveRetention() {
         enabled: $("#retentionEnabled").checked,
         days: Number($("#retentionDays").value),
         minKeep: Number($("#retentionMinKeep").value),
+        autoEnabled: $("#retentionAutoEnabled").checked,
+        autoDays: Number($("#retentionAutoDays").value),
       }),
     });
     toast("清理策略已保存", "ok");
@@ -1882,7 +1931,8 @@ function groupChatName(groupId, chatId) {
 }
 // 群 SOP：流程模板 + 当前运行实例
 // runs：本群所有进行中的流程；activeRunId：面板当前查看的流程；run：由 runs 派生，兼容旧代码
-const gcSopState = { runs: [], run: null, activeRunId: "", templates: [], collapsed: false, selectedTpl: "", selectedStep: null, busy: false };
+const gcSopState = { runs: [], run: null, activeRunId: "", templates: [], collapsed: true, selectedTpl: "", selectedStep: null, busy: false, mode: "template", plan: null, planRisk: null };
+let gcSopTraceTick = null; // 执行轨迹「执行中」实时行刷新定时器
 
 /** 把群聊会话转换成会话卡片结构，和 Pi 会话混排展示（一个群可有多条） */
 function groupSessions() {
@@ -1937,6 +1987,10 @@ function isAutoSession(s) {
 function isGroupReplySession(s) {
   return /^任务\s*·\s*群聊回应\s*·/.test(String(s?.name || ""));
 }
+/** 群 SOP 阶段派活产生的会话：属于协作群流程，不是员工的个人对话 */
+function isSopTaskSession(s) {
+  return /^任务\s*·\s*SOP\s*·/.test(String(s?.name || ""));
+}
 /** 从首条 prompt「# 群聊发言：<群名>」反推归属群，兼容旧会话没有 adminGroupId 的情况 */
 function groupReplyGroupId(s) {
   const m = String(s?.preview || "").match(/^#\s*群聊发言[：:]\s*([^\n]+)/m);
@@ -1947,23 +2001,25 @@ function groupReplyGroupId(s) {
 }
 
 function sessSessionsForEmp(emp) {
-  // 自动任务单独一类：触发器定时任务、群聊唤醒、SOP 阶段派活都从这里看
+  // 群聊回应 / SOP 阶段派活都是「执行记录」：回复与结论都写在群里，
+  // 完整会话在群聊的「执行记录」面板查看，会话列表（员工/群/全部/我的）一律不再列。
+  const isExecRecord = (s) => isGroupReplySession(s) || isSopTaskSession(s);
+  // 自动任务单独一类：触发器定时任务
   const sessions = sessionTaskTab === "auto"
-    ? sessionsCache.filter(isAutoSession)
-    : sessionsCache.filter((s) => !isAutoSession(s));
+    ? sessionsCache.filter((s) => isAutoSession(s) && !isExecRecord(s))
+    : sessionsCache.filter((s) => !isAutoSession(s) && !isExecRecord(s));
   if (sessionTaskTab === "auto") {
     if (emp === "__all__") return sessions;
     if (emp === "__me__") return sessions.filter((s) => !s.employeeId && !s.groupId);
     if (emp.startsWith("group:")) return [];
     return sessions.filter((s) => s.employeeId === emp);
   }
-  // 群聊回应只是执行记录，回复已经写在群里：会话列表（员工/群/全部）都不再重复列一行
-  const owned = sessions.filter((s) => !isGroupReplySession(s));
+  const owned = sessions;
   if (emp === "__all__") return [...owned, ...groupSessions()];
   if (emp === "__me__") return owned.filter((s) => !s.employeeId && !s.groupId);
   if (emp.startsWith("group:")) {
     const gid = emp.slice(6);
-    // 该群所有群聊会话 + 手动新建的群归属 Pi 会话
+    // 该群所有群聊会话 + 手动新建的群归属 Pi 会话（执行记录不在这里）
     return [...groupSessions().filter((s) => s.groupId === gid), ...owned.filter((s) => s.groupId === gid)];
   }
   return owned.filter((s) => s.employeeId === emp);
@@ -1971,9 +2027,10 @@ function sessSessionsForEmp(emp) {
 
 /** 会话类型 tab 的计数与选中态 */
 function renderSessionTaskTabs() {
-  // 与列表保持一致：群聊回应执行记录不计入「对话任务」
-  const chatN = sessionsCache.filter((s) => !isAutoSession(s) && !isGroupReplySession(s)).length + groupSessions().length;
-  const autoN = sessionsCache.filter(isAutoSession).length;
+  // 与列表保持一致：群聊回应 / SOP 阶段会话都是执行记录，不计入会话分类
+  const isExecRecord = (s) => isGroupReplySession(s) || isSopTaskSession(s);
+  const chatN = sessionsCache.filter((s) => !isAutoSession(s) && !isExecRecord(s)).length + groupSessions().length;
+  const autoN = sessionsCache.filter((s) => isAutoSession(s) && !isExecRecord(s)).length;
   const $chat = $("#tabCountChat"), $auto = $("#tabCountAuto");
   if ($chat) $chat.textContent = chatN;
   if ($auto) $auto.textContent = autoN;
@@ -2478,9 +2535,13 @@ function chatBubble(role, text, meta = "", rich = false, images = [], entryId = 
   const forkBtn = (role === "user" && !isTaskCard && entryId)
     ? `<button class="chat-fork-btn" data-fork-entry="${esc(entryId)}" title="从这条消息分叉出新会话" aria-label="从此消息分叉"><svg class="icon"><use href="#i-git-branch"/></svg>分叉</button>` : "";
   const extBtns = renderExtButtons(text, isTaskCard ? "task" : (role === "user" ? "user" : "assistant"));
+  // 单条消息手动精简：只给有正文的 assistant 消息加按钮，点一次生成一次（不依赖会话级自动开关）
+  const summaryBtn = (role === "assistant" && String(text || "").trim())
+    ? `<button class="msg-ext-btn msg-summary-btn" data-summary-role="chat" onclick="manualSummary(this)" title="对这条消息单独生成精简结论（会额外消耗 token）">${icon("sparkle")}精简</button>` : "";
   wrap.innerHTML = `<div class="chat-avatar ${role}">${esc(avatar)}</div>
-    <div class="chat-msg-body"><div class="chat-msg-head"><b>${esc(label)}</b>${meta ? `<span class="chat-msg-meta">${esc(meta)}</span>` : ""}${extBtns}${forkBtn}</div>
+    <div class="chat-msg-body"><div class="chat-msg-head"><b>${esc(label)}</b>${meta ? `<span class="chat-msg-meta">${esc(meta)}</span>` : ""}${extBtns}${summaryBtn}${forkBtn}</div>
     <div class="chat-msg-text"></div></div>`;
+  if (summaryBtn) wrap.dataset.rawText = String(text || "").slice(0, 20000); // 缓存原文供手动精简取用
   const el = wrap.querySelector(".chat-msg-text");
   if (rich) { el.classList.add("rt-rendered"); el.innerHTML = richMessage(text); } else el.textContent = text;
   if (images?.length) {
@@ -2499,7 +2560,13 @@ function chatBubble(role, text, meta = "", rich = false, images = [], entryId = 
     }
     el.appendChild(gallery);
   }
-  $("#chatMessages").appendChild(wrap);
+  // 「正在思考」占位在 chatSend 里先落 DOM，用户消息则由稍后的 SSE user_echo 追加。
+  // 若直接 append 到末尾，思考气泡就会排在「我」的消息上方——必须插到占位前面。
+  if (role === "user" && chatThinkingEl?.isConnected && chatThinkingEl.parentNode === box) {
+    box.insertBefore(wrap, chatThinkingEl);
+  } else {
+    box.appendChild(wrap);
+  }
   chatScroll();
   return wrap;
 }
@@ -3409,6 +3476,7 @@ async function viewSession(file, name) {
           textEl.classList.add("rt-rendered");
           const body = d.text ? richMessage(d.text) : "";
           textEl.innerHTML = body + `<div class="rt-error"><svg class="icon"><use href="#i-circle-alert"/></svg><div class="rt-error-text"><b>模型响应失败</b><span>${esc(d.error)}</span></div></div>`;
+          if (d.text) target.dataset.rawText = String(d.text).slice(0, 20000);
         }
         chatSetStatus("err", "响应失败");
         chatStreamEl = null;
@@ -3423,7 +3491,14 @@ async function viewSession(file, name) {
       }
       if (d.text && chatStreamEl) {
         const textEl = chatStreamEl.querySelector(".chat-msg-text");
+        textEl.classList.add("rt-rendered"); // 流式气泡建时 rich=false，定格为富文本后要取消 pre-wrap
         textEl.innerHTML = richMessage(d.text);
+        chatStreamEl.dataset.rawText = String(d.text).slice(0, 20000); // 供单条手动精简取用
+        // 流式气泡建时正文为空，没有「精简」按钮；定格后补上
+        if (!chatStreamEl.querySelector(".msg-summary-btn")) {
+          const head = chatStreamEl.querySelector(".chat-msg-head");
+          if (head) head.insertAdjacentHTML("beforeend", `<button class="msg-ext-btn msg-summary-btn" data-summary-role="chat" onclick="manualSummary(this)" title="对这条消息单独生成精简结论（会额外消耗 token）">${icon("sparkle")}精简</button>`);
+        }
         if (chatFile && summaryEnabled(chatFile)) {
           renderSummary(chatStreamEl, d.text);
         }
@@ -3481,7 +3556,11 @@ async function viewSession(file, name) {
       toast(`Pi 进程已退出（code ${d.code}）`, "err");
     });
     chatES.onerror = () => {
-      chatSetStatus("err", "连接断开");
+      // 兜底：若休眠广播没赶上（电脑睡眠太快），这里查一次真实状态，避免把「休眠中」误报成「连接断开」
+      api("/api/health").then((h) => {
+        if (h?.hibernating && !hibernating) applyRemoteHibernate(true, "合盖自动");
+        else chatSetStatus("err", "连接断开");
+      }).catch(() => chatSetStatus("err", "连接断开"));
     };
   } catch (e) {
     toast(`连接失败：${e.message}`, "err");
@@ -4001,6 +4080,9 @@ function onProviderSelect() {
   const id = $("#mf-providerSelect").value;
   const customInput = $("#mf-providerId");
   const modelSel = $("#mf-modelSelect");
+  remoteModels = [];
+  const fh = $("#modelFetchHint");
+  if (fh) { fh.className = "model-fetch-hint"; fh.textContent = ""; }
   if (id === "__custom__") {
     customInput.classList.remove("hidden");
     customInput.value = "";
@@ -4036,12 +4118,52 @@ function onProviderSelect() {
   checkBuiltinHint();
 }
 
+// 从厂商在线拉取模型列表：用弹窗里的 Base URL / Key / API 类型，服务端代理调用 /models
+let remoteModels = [];
+async function fetchRemoteModels() {
+  const baseUrl = ($("#mf-baseUrl")?.value || "").trim();
+  const apiKey = ($("#mf-apiKey")?.value || "").trim();
+  const apiType = ($("#mf-api")?.value || "").trim();
+  const hint = $("#modelFetchHint");
+  const btn = $("#fetchRemoteBtn");
+  const provider = ($("#mf-providerId") && !$("#mf-providerId").classList.contains("hidden")
+    ? $("#mf-providerId").value : $("#mf-providerSelect")?.value || "").trim();
+  if (!baseUrl) { toast("请先填写 Base URL", "err"); return; }
+  if (btn) { btn.classList.add("busy"); btn.disabled = true; }
+  if (hint) { hint.className = "model-fetch-hint loading"; hint.textContent = "正在从厂商拉取模型列表…"; }
+  try {
+    const r = await api("/api/models/fetch-remote", {
+      method: "POST",
+      body: JSON.stringify({ baseUrl, apiKey, api: apiType, provider }),
+    });
+    remoteModels = r.models || [];
+    const sel = $("#mf-modelSelect");
+    // 手动模式下先切回下拉，让拉到的列表可见
+    if (modelManualMode) setModelManual(false);
+    sel.innerHTML =
+      `<option value="">— 从厂商拉取到 ${r.count} 个模型，请选择一个 —</option>` +
+      remoteModels.map((m) => `<option value="${esc(m.id)}">${esc(m.name)} — ${esc(m.id)}</option>`).join("");
+    $("#modelSelectHint").textContent = `在线拉取 ${r.count} 个模型（${r.latencyMs}ms）`;
+    if (hint) {
+      hint.className = "model-fetch-hint ok";
+      hint.textContent = `✓ 已拉取 ${r.count} 个模型 · ${esc(r.source)}`;
+    }
+  } catch (e) {
+    remoteModels = [];
+    const msg = String(e.message || "未知错误").replace(/^拉取失败[：:]\s*/, "");
+    if (hint) { hint.className = "model-fetch-hint err"; hint.textContent = `拉取失败：${msg}`; }
+    toast(`拉取失败：${msg}`, "err");
+  } finally {
+    if (btn) { btn.classList.remove("busy"); btn.disabled = false; }
+  }
+}
+
 // 选模型 → 自动填模型 ID/显示名/上下文/输出/输入类型/reasoning
 function onModelSelect() {
   const id = $("#mf-modelSelect").value;
   if (!id) return;
   const p = getProviderById($("#mf-providerSelect").value);
-  const m = p?.models.find((x) => x.id === id);
+  const m = remoteModels.find((x) => x.id === id) || p?.models.find((x) => x.id === id);
   if (!m) return;
   $("#mf-modelId").value = m.id; // 值载体
   $("#mf-modelName").value = m.name;
@@ -5014,6 +5136,189 @@ function scheduleUsageRefresh() {
   }, 400);
 }
 
+// ---------- SQL 执行监控：右侧浮动消息 ----------
+// 事件由服务端 sql_event 推送：start → 计时卡片；done/rejected/failed → 按数据源设置的秒数消失（默认 10 秒）
+const SQL_MON = { items: new Map(), tick: null, MAX: 6 };
+
+/** 执行人展示名：优先用服务端补的员工名，回退到原始 actor */
+function sqlMonActor(d) {
+  if (!d || typeof d !== "object") return sqlMonActor({ actor: d });
+  if (d.employeeName) return d.employeeName;
+  const actor = String(d.actor || "");
+  if (!actor || actor === "admin") return "管理员";
+  if (actor.startsWith("task:")) return `员工任务 ${actor.slice(5, 11)}`;
+  if (actor.startsWith("chat:")) return "我的会话";
+  return actor.slice(0, 24);
+}
+/** 执行人片段：有关联会话时可直接点名字跳转 */
+function sqlMonWhoHtml(d) {
+  const name = esc(sqlMonActor(d));
+  if (!d?.sessionFile) return `<span class="sql-mon-who">${name}</span>`;
+  return `<button class="sql-mon-who sql-mon-link" onclick="event.stopPropagation();sqlMonJump('${esc(d.sqlId)}')" title="跳转到对应会话">${name}</button>`;
+}
+/** 从浮动卡片跳到对应会话（复用任务→会话的跳转入口） */
+function sqlMonJump(id) {
+  const d = SQL_MON.items.get(id)?.data;
+  if (!d?.sessionFile) { toast("这条 SQL 没有关联会话", "warn"); return; }
+  openTaskSession(d.sessionFile, d.sessionName || sqlMonActor(d), "jump");
+}
+function sqlMonElapsed(startAt) {
+  return Math.max(0, Math.floor((Date.now() - startAt) / 1000));
+}
+/** 浮动卡片保留时长：来自数据源设置，1-300 秒，缺省 10 秒 */
+function sqlMonHoldMs(d) {
+  const n = Number(d?.notifySeconds);
+  return (Number.isFinite(n) && n >= 1 ? Math.min(n, 300) : 10) * 1000;
+}
+function sqlMonEnsureTick() {
+  if (SQL_MON.tick) return;
+  SQL_MON.tick = setInterval(() => {
+    let any = false;
+    for (const item of SQL_MON.items.values()) {
+      any = true;
+      if (item.phase === "start") {
+        const el = document.querySelector(`[data-sqlmid="${item.id}"] .sql-mon-elapsed`);
+        if (el) el.textContent = `已执行 ${sqlMonElapsed(item.startAt)} 秒`;
+      }
+      const cd = document.querySelector(`[data-sqlmid="${item.id}"] .sql-mon-countdown`);
+      if (cd && item.expiresAt) {
+        const left = Math.max(0, Math.ceil((item.expiresAt - Date.now()) / 1000));
+        cd.textContent = left > 0 ? `${left}s 后关闭` : "即将关闭";
+      }
+    }
+    if (!any && SQL_MON.tick) { clearInterval(SQL_MON.tick); SQL_MON.tick = null; }
+  }, 1000);
+}
+/** 收起一条浮动：先淡出，再移除 */
+function sqlMonDismiss(id, delay = 0) {
+  const item = SQL_MON.items.get(id);
+  if (!item) return;
+  clearTimeout(item.timer);
+  item.timer = setTimeout(() => {
+    const el = document.querySelector(`[data-sqlmid="${id}"]`);
+    if (el) { el.classList.add("out"); setTimeout(() => el.remove(), 260); }
+    SQL_MON.items.delete(id);
+  }, delay);
+}
+function sqlMonRender(d) {
+  const box = $("#sqlMonitor");
+  if (!box || d.notify === false) return;
+  let item = SQL_MON.items.get(d.sqlId);
+
+  if (d.phase === "start") {
+    // 同库同 SQL 频繁触发时，最多保留 MAX 条，旧的立即收起
+    if (!item && SQL_MON.items.size >= SQL_MON.MAX) {
+      const oldest = SQL_MON.items.keys().next().value;
+      if (oldest) sqlMonDismiss(oldest, 0);
+    }
+    if (!item) {
+      item = { id: d.sqlId, phase: "start", startAt: Date.now(), timer: null, data: d, expiresAt: 0 };
+      SQL_MON.items.set(d.sqlId, item);
+    }
+    item.data = d;
+    const el = document.createElement("div");
+    el.className = "sql-mon-card running";
+    el.dataset.sqlmid = d.sqlId;
+    el.title = "点击查看完整 SQL 与详情";
+    el.onclick = () => openSqlDetail(d.sqlId);
+    el.innerHTML = `<div class="sql-mon-top"><svg class="icon"><use href="#i-terminal"/></svg><b>SQL 执行中</b><span class="sql-mon-elapsed">已执行 0 秒</span><span class="sql-mon-countdown"></span></div>
+      <div class="sql-mon-line">${sqlMonWhoHtml(d)} 在 <span class="sql-mon-db">${esc(d.dataSourceName || "—")}</span> 库执行 SQL：</div>
+      <div class="sql-mon-sql" title="${esc(d.sql || "")}">${esc(d.sql || "—")}</div>`;
+    box.appendChild(el);
+    sqlMonEnsureTick();
+    return;
+  }
+
+  // 终态：更新已存在的卡片；若卡片不存在（页面刚打开错过 start）则补一张
+  if (!item) {
+    item = { id: d.sqlId, phase: d.phase, startAt: Date.now() - (d.durationMs || 0), timer: null, data: d, expiresAt: 0 };
+    SQL_MON.items.set(d.sqlId, item);
+    const el = document.createElement("div");
+    el.className = "sql-mon-card";
+    el.dataset.sqlmid = d.sqlId;
+    el.title = "点击查看完整 SQL 与详情";
+    el.onclick = () => openSqlDetail(d.sqlId);
+    el.innerHTML = `<div class="sql-mon-top"><svg class="icon"><use href="#i-terminal"/></svg><b>SQL</b><span class="sql-mon-elapsed"></span><span class="sql-mon-countdown"></span></div>
+      <div class="sql-mon-line"></div><div class="sql-mon-sql" title="${esc(d.sql || "")}">${esc(d.sql || "—")}</div>`;
+    box.appendChild(el);
+  }
+  item.data = d;
+  const el = document.querySelector(`[data-sqlmid="${d.sqlId}"]`);
+  item.phase = d.phase;
+  const bad = d.phase === "rejected" || d.phase === "failed";
+  if (el) {
+    el.classList.remove("running");
+    el.classList.add(bad ? "bad" : "ok");
+    el.querySelector(".sql-mon-top b").textContent = bad ? "非法 SQL 已拦截" : "SQL 执行完成";
+    const use = el.querySelector(".sql-mon-top use");
+    if (use) use.setAttribute("href", bad ? "#i-circle-alert" : "#i-circle-check");
+    const secs = d.durationMs ? (d.durationMs / 1000).toFixed(1) : sqlMonElapsed(item.startAt);
+    el.querySelector(".sql-mon-elapsed").textContent = `耗时 ${secs} 秒`;
+    const line = el.querySelector(".sql-mon-line");
+    if (line) {
+      line.innerHTML = `${sqlMonWhoHtml(d)} 在 <span class="sql-mon-db">${esc(d.dataSourceName || "—")}</span> 库执行 SQL`
+        + (d.rowCount !== undefined ? ` · 返回 ${d.rowCount} 行` : "")
+        + (d.error ? ` · <span class="sql-mon-err">${esc(d.error)}</span>` : "");
+    }
+  }
+  // 非法 SQL 同时进消息中心；正常 SQL 只浮动
+  if (bad) {
+    try {
+      mcPush({
+        key: `sql:${d.sqlId}`, kind: "failed",
+        title: "非法 SQL 已拦截",
+        body: `${sqlMonActor(d)} 在「${d.dataSourceName || "—"}」库执行：${d.sql || "—"}${d.error ? `｜${d.error}` : ""}`.slice(0, 400),
+        action: "none",
+      });
+    } catch {}
+  }
+  const holdMs = sqlMonHoldMs(d);
+  item.expiresAt = Date.now() + holdMs;
+  const cd = el?.querySelector(".sql-mon-countdown");
+  if (cd) cd.textContent = `${Math.ceil(holdMs / 1000)}s 后关闭`;
+  sqlMonEnsureTick();
+  // 按数据源配置的秒数消失（默认 10 秒）；非法 SQL 另进消息中心长期留痕
+  sqlMonDismiss(d.sqlId, holdMs);
+}
+function sqlMonOnEvent(e) {
+  try { sqlMonRender(JSON.parse(e.data || "{}")); } catch {}
+}
+
+/** 点浮动卡片：弹窗看完整 SQL、执行人和会话入口 */
+function openSqlDetail(id) {
+  const d = SQL_MON.items.get(id)?.data;
+  if (!d) { toast("这条监控已消失", "warn"); return; }
+  const bad = d.phase === "rejected" || d.phase === "failed";
+  $("#sqlDetailTitle").textContent = bad ? "非法 SQL 详情" : (d.phase === "start" ? "SQL 执行详情" : "SQL 执行详情");
+  $("#sqlDetailSub").textContent = `${sqlMonActor(d)} · ${d.dataSourceName || "—"} · ${d.env || ""}`;
+  $("#sqlDetailSql").textContent = d.sql || "—";
+  const err = $("#sqlDetailError");
+  if (err) { err.textContent = d.error || ""; err.classList.toggle("hidden", !d.error); }
+  const meta = $("#sqlDetailMeta");
+  if (meta) {
+    const rows = [
+      ["执行人", sqlMonActor(d)],
+      ["数据源", `${d.dataSourceName || "—"}${d.env ? ` · ${d.env}` : ""}`],
+      ["状态", d.phase === "start" ? "执行中" : bad ? "已拦截 / 失败" : "执行完成"],
+      ["耗时", d.durationMs ? `${(d.durationMs / 1000).toFixed(1)} 秒` : `${sqlMonElapsed(SQL_MON.items.get(id)?.startAt || Date.now())} 秒`],
+      ["返回行数", d.rowCount !== undefined ? `${d.rowCount} 行${d.truncated ? "（已截断）" : ""}` : "—"],
+      ["显示时长", `${sqlMonHoldMs(d) / 1000} 秒`],
+      ["事件 ID", d.sqlId || "—"],
+    ];
+    meta.innerHTML = rows.map(([k, v]) => `<div class="sql-detail-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("");
+  }
+  const jump = $("#sqlDetailJump");
+  if (jump) {
+    jump.classList.toggle("hidden", !d.sessionFile);
+    jump.onclick = () => {
+      closeSqlDetail();
+      if (d.sessionFile) openTaskSession(d.sessionFile, d.sessionName || sqlMonActor(d), "jump");
+    };
+  }
+  $("#sqlDetailModal").classList.remove("hidden");
+}
+function closeSqlDetail() { $("#sqlDetailModal")?.classList.add("hidden"); }
+
 function connectOrgEvents() {
   if (orgES) return;
   try {
@@ -5035,6 +5340,8 @@ function connectOrgEvents() {
       try { mcCollectEvent(e.type || d.type, d); } catch {}
     };
     ["task_created","task_assigned","task_status","task_done","task_failed","handoff","trigger_fired","approval","message","employee_usage","chat_run_state"].forEach((ev) => orgES.addEventListener(ev, relabel));
+    // SQL 执行监控：右侧浮动消息 + 非法 SQL 进消息中心
+    orgES.addEventListener("sql_event", sqlMonOnEvent);
     // 待确认记忆：实时进消息中心 + 侧栏角标，点击直达记忆中心；正在看记忆中心时不重复提醒
     orgES.addEventListener("memory_pending", (e) => {
       try {
@@ -5075,9 +5382,9 @@ function connectOrgEvents() {
         gcStartStreamReply(d.taskId, emp?.name || d.assignee, d.replyTo || "");
       } catch {}
     });
-    // 执行状态条：工具调用计数 + 终态收尾
+    // 执行状态条：工具调用计数 + 当前工具名 + 终态收尾
     orgES.addEventListener("task_tool", (e) => {
-      try { const d = JSON.parse(e.data || "{}"); if (d.phase === "start") gcRunTool(d); } catch {}
+      try { const d = JSON.parse(e.data || "{}"); gcRunTool(d); } catch {}
     });
     ["task_done", "task_failed"].forEach((ev) => orgES.addEventListener(ev, (e) => {
       try { const d = JSON.parse(e.data || "{}"); if (d.taskId) gcRunFinish(d.taskId, ev === "task_done"); } catch {}
@@ -5141,6 +5448,19 @@ function connectOrgEvents() {
         }
       } catch {}
     });
+    // 休眠/唤醒由后端发起时（如合盖自动休眠），同步前端状态并主动处理 SSE，避免误报「连接断开」
+    orgES.addEventListener("hibernation", (e) => {
+      try { const d = JSON.parse(e.data || "{}"); applyRemoteHibernate(d.state === "on", d.reason); } catch {}
+    });
+    // 连接建立时同步休眠态：电脑睡眠期间错过的休眠事件，靠这里补上
+    orgES.addEventListener("hello", (e) => {
+      try {
+        const d = JSON.parse(e.data || "{}");
+        if (typeof d.hibernating !== "boolean" || d.hibernating === hibernating) return;
+        if (d.hibernating) applyRemoteHibernate(true, "合盖自动"); // 补关 SSE + 切「休眠中」，覆盖残留的「连接断开」
+        else applyHibernateUI(false); // 唤醒由 toggleHibernate 补连，这里只同步 UI
+      } catch {}
+    });
   } catch {}
 }
 
@@ -5192,7 +5512,7 @@ async function renderEdAutonomous() {
   html += `<div class="ed-trigger-head"><h3 class="ed-section-title" style="margin:0">定时任务（${mine.length}）· ${enabledN} 启用</h3><button class="btn btn-sm primary" onclick='openTriggerModal("",${JSON.stringify(emp.id)})'>${icon("plus")}新建自主工作</button></div>`;
   html += mine.length ? mine.map((t) => {
     const meta = [
-      t.type === "interval" ? `每 ${t.intervalMin} 分钟` : t.type === "once" ? "一次性" : esc(t.cron || "自定义"),
+      trgScheduleText(t),
       `已运行 ${t.runCount || 0}${t.maxRuns ? "/" + t.maxRuns : ""} 次`,
       `上次 ${t.lastRunAt ? esc(String(t.lastRunAt).slice(5, 16).replace("T", " ")) : "从未"}`,
     ].join(" · ");
@@ -5368,20 +5688,50 @@ async function renderEdOverview() {
   const usageCny = Number(usage.totalCostCny) || 0;
   const todayTokens = Number(usage.todayTokens) || 0;
   const todayCny = Number(usage.todayCostCny) || 0;
-  const stats = [
-    ["状态", emp.status === "active" ? "在线" : emp.status === "idle" ? "停用" : "归档"],
-    ["负责岗位", (companyData.roles || []).find((r) => r.id === emp.role)?.label || emp.role || "自定义"],
-    ["任务总数", myTasks.length],
-    ["进行中", myTasks.filter((t) => t.status === "doing").length],
-    ["已完成", myTasks.filter((t) => t.status === "done").length],
-    ["技能数", (emp.skills || []).length],
-    ["待确认记忆", emp.pendingMemory || 0, "到「记忆」页确认后才生效"],
-    ["今日 Token", `${fmtTokens(todayTokens)}${todayTokens ? " tok" : ""}`, `${fmtTokensFull(todayTokens)} tokens · 今日真实用量`],
-    ["今日金额", fmtCost(todayCny)],
-    ["累计 Token", `${fmtTokens(usageTokens)}${usageTokens ? " tok" : ""}`, `${fmtTokensFull(usageTokens)} tokens`],
-    ["累计金额", fmtCost(usageCny)],
-  ];
-  let html = `<div class="overview-grid">${stats.map(([k, v, tip]) => `<div class="ov-stat"${tip ? ` title="${esc(tip)}"` : ""}><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("")}</div>`;
+  const roleLabel = (companyData.roles || []).find((r) => r.id === emp.role)?.label || emp.role || "自定义";
+  const statusText = emp.status === "active" ? "在线" : emp.status === "idle" ? "停用" : "归档";
+  const doingCount = myTasks.filter((t) => t.status === "doing").length;
+  const doneCount = myTasks.filter((t) => t.status === "done").length;
+  const pendingMem = emp.pendingMemory || 0;
+  const curProvider = emp.model?.provider || "";
+  const curModel = emp.model?.id || "";
+  const effSpec = resolved?.provider && resolved?.id ? `${resolved.provider}/${resolved.id}` : (curProvider && curModel ? `${curProvider}/${curModel}` : "Pi 默认");
+  const effSource = resolved?.sourceLabel || (curProvider && curModel ? "员工级配置" : "系统默认");
+  const noConfigured = !(configuredModels.providers || []).length;
+  // 单个数据单元：图标 + 标签 + 值；tone 决定强调色，big 决定主次
+  const tile = (ico, label, value, tone = "", tip = "", big = false) =>
+    `<div class="ov-tile${tone ? ` ov-${tone}` : ""}${big ? " ov-big" : ""}"${tip ? ` title="${esc(tip)}"` : ""}>
+      <div class="ov-tile-top">${icon(ico)}<span>${esc(label)}</span></div>
+      <div class="ov-tile-val">${esc(value)}</div>
+    </div>`;
+
+  // 身份条：状态灯 + 岗位 + 生效模型，一眼看清「它是谁、在跑什么」
+  let html = `<div class="ov-identity">
+    <span class="ov-status ov-status-${esc(emp.status || "idle")}"><i></i>${esc(statusText)}</span>
+    <span class="ov-id-sep"></span>
+    <span class="ov-id-role">${icon("briefcase")}${esc(roleLabel)}</span>
+    <span class="ov-id-sep"></span>
+    <span class="ov-id-model">${icon("cpu")}${esc(effSpec || "")}</span>
+  </div>`;
+
+  // 用量区：今日为主（强调色 + 大数字），累计为辅
+  html += `<div class="ov-section-label">用量 <span>USAGE</span></div>
+  <div class="ov-group ov-usage">
+    ${tile("activity", "今日 Token", `${fmtTokens(todayTokens)}${todayTokens ? " tok" : ""}`, "cyan", `${fmtTokensFull(todayTokens)} tokens · 今日真实用量`, true)}
+    ${tile("coins", "今日金额", fmtCost(todayCny), "amber", "", true)}
+    ${tile("layers", "累计 Token", `${fmtTokens(usageTokens)}${usageTokens ? " tok" : ""}`, "", `${fmtTokensFull(usageTokens)} tokens`)}
+    ${tile("coins", "累计金额", fmtCost(usageCny))}
+  </div>`;
+
+  // 工作区：任务/技能/记忆，待确认记忆有值时高亮提醒
+  html += `<div class="ov-section-label">工作 <span>WORK</span></div>
+  <div class="ov-group ov-work">
+    ${tile("grid", "任务总数", myTasks.length)}
+    ${tile("refresh", "进行中", doingCount, "purple")}
+    ${tile("circle-check", "已完成", doneCount, "green")}
+    ${tile("zap", "技能数", (emp.skills || []).length)}
+    ${tile("sparkle", "待确认记忆", pendingMem, pendingMem ? "amber" : "", pendingMem ? "到「记忆」页确认后才生效" : "")}
+  </div>`;
   html += `<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
     <button class="btn btn-sm" onclick='resetEmployeeUsage(${JSON.stringify(emp.id)})'>${icon("refresh")}重置累计用量</button>
     <span style="font-size:11px;color:var(--text-3)">${usage.resetAt ? `上次重置 ${esc(fmtSessionTime(usage.resetAt))}` : "含会话、群聊 @ 唤醒与群 SOP 任务消耗"} · 今日/近30天为会话真实用量，重置不影响</span>
@@ -5390,11 +5740,6 @@ async function renderEdOverview() {
   html += `<div style="margin-top:16px"><h3 class="ed-section-title" style="margin-bottom:6px">近 30 天用量趋势</h3>${empUsageChart(usage.daily)}</div>`;
 
   // 员工级模型基线：可在这里直接改；团队/会话的覆盖不在这里显示，避免误以为被改掉
-  const curProvider = emp.model?.provider || "";
-  const curModel = emp.model?.id || "";
-  const effSpec = resolved?.provider && resolved?.id ? `${resolved.provider}/${resolved.id}` : (curProvider && curModel ? `${curProvider}/${curModel}` : "Pi 默认");
-  const effSource = resolved?.sourceLabel || (curProvider && curModel ? "员工级配置" : "系统默认");
-  const noConfigured = !(configuredModels.providers || []).length;
   html += `<div class="ed-model-card">
     <div class="ed-model-head"><h3 class="ed-section-title" style="margin:0">运行模型</h3><span class="ed-model-source" title="默认上下文下的生效结果">当前生效 ${esc(effSpec)} · ${esc(effSource)}</span></div>
     <div class="ed-model-row">
@@ -5829,6 +6174,9 @@ async function openGroupModal(id = "") {
   const g = (companyData?.groups || []).find((x) => x.id === id);
   $("#groupId").value = g?.id || "";
   $("#groupModalTitle").textContent = g ? "编辑团队" : "新建团队";
+  const sub = $("#groupModalSub");
+  if (sub) sub.textContent = g ? `${g.name} · 修改后立即影响群聊与派活` : "把互补的员工组成一个协作团队";
+  gmSwitchTab("basic");
   $("#groupName").value = g?.name || "";
   $("#groupDesc").value = g?.description || "";
   const emps = companyData?.employees || [];
@@ -5837,13 +6185,14 @@ async function openGroupModal(id = "") {
   $("#groupMembers").innerHTML = emps.length ? emps.map((e) => {
     const checked = selectedMembers.has(e.id);
     return `<label class="member-check ${checked ? "checked" : ""}">
-      <input type="checkbox" value="${esc(e.id)}" ${checked ? "checked" : ""} onchange="this.parentElement.classList.toggle('checked',this.checked)">
+      <input type="checkbox" value="${esc(e.id)}" ${checked ? "checked" : ""} onchange="this.parentElement.classList.toggle('checked',this.checked);gmUpdateMemberCount()">
       <span class="mc-avatar">${esc(String(e.name || "?").slice(0, 1).toUpperCase())}</span>
       <span class="mc-meta"><b>${esc(e.name || e.id)}</b><small>${esc(roleLabel(e.role) || e.role || "员工")}</small></span>
       <svg class="icon mc-check"><use href="#i-check"/></svg>
     </label>`;
   }).join("") : `<div class="member-check-empty">还没有员工，可先在「员工管理」创建</div>`;
   $("#groupModal").classList.remove("hidden");
+  gmUpdateMemberCount();
   await Promise.all([
     renderChipPicker("#gm-skills", g?.skills || [], "skills"),
     renderChipPicker("#gm-workflows", g?.workflows || [], "workflows"),
@@ -5851,11 +6200,25 @@ async function openGroupModal(id = "") {
   ]);
 }
 function closeGroupModal() { $("#groupModal").classList.add("hidden"); }
+/** 团队编辑弹窗分页：只切显示，全部表单留在 DOM 里，提交逻辑不变 */
+function gmSwitchTab(name) {
+  const modal = $("#groupModal");
+  if (!modal) return;
+  $$(".gm-tab", modal).forEach((b) => b.classList.toggle("active", b.dataset.pane === name));
+  $$(".gm-pane", modal).forEach((p) => p.classList.toggle("active", p.id === `gmPane${name[0].toUpperCase()}${name.slice(1)}`));
+}
+function gmUpdateMemberCount() {
+  const el = $("#gmMemberCount");
+  if (!el) return;
+  const n = $$("#groupMembers input[type=checkbox]:checked").length;
+  el.textContent = n ? String(n) : "";
+}
 function toggleAllGroupMembers(checked) {
   $$("#groupMembers input[type=checkbox]").forEach((el) => {
     el.checked = !!checked;
     el.parentElement?.classList.toggle("checked", !!checked);
   });
+  gmUpdateMemberCount();
 }
 async function submitGroup() {
   const members = $$("#groupMembers input[type=checkbox]:checked").map((el) => el.value);
@@ -5867,8 +6230,11 @@ async function submitGroup() {
     skills: pickedChips("#gm-skills"), workflows: pickedChips("#gm-workflows"),
   };
   if (!payload.name) { toast("请填写团队名称", "err"); return; }
-  try { await api("/api/org/groups", { method: "POST", body: JSON.stringify(payload) }); toast("团队已保存", "ok"); closeGroupModal(); loadGroups(); }
-  catch (e) { toast(e.message, "err"); }
+  try {
+    await api("/api/org/groups", { method: "POST", body: JSON.stringify(payload) });
+    toast("团队已保存", "ok"); closeGroupModal(); loadGroups();
+    refreshGroupViews(payload.id).catch(() => {});
+  } catch (e) { toast(e.message, "err"); }
 }
 async function deleteGroup(id) {
   if (!(await appConfirm({
@@ -5881,6 +6247,94 @@ async function deleteGroup(id) {
   catch (e) { toast(e.message, "err"); }
 }
 function openGroupTask(groupId) { openTaskModal(); $("#taskGroup").value = groupId; }
+
+// ---------- 群信息：查看 / 编辑 ----------
+let groupInfoId = "";
+/** 从当前群聊头部打开群信息；与弹层/会话中心宿主无关 */
+async function openGroupInfo() {
+  const gid = gcState.groupId;
+  if (!gid) { toast("请先打开一个群聊", "err"); return; }
+  groupInfoId = gid;
+  $("#groupInfoModal")?.classList.remove("hidden");
+  await renderGroupInfo();
+}
+function closeGroupInfo() { $("#groupInfoModal")?.classList.add("hidden"); }
+/** 群信息里点「设置本会话成员模型」：关掉本弹窗，打开会话级模型弹窗 */
+async function openChatModelFromInfo() {
+  closeGroupInfo();
+  await openChatModelModal();
+}
+function editGroupFromInfo() {
+  const gid = groupInfoId || gcState.groupId;
+  closeGroupInfo();
+  if (gid) openGroupModal(gid);
+}
+/** 编辑保存后同步缓存与当前视图，避免头部/信息卡还显示旧资料 */
+async function refreshGroupViews(gid) {
+  try {
+    await loadCompany();
+    groupsCache = companyData?.groups || [];
+    if ($("#groupInfoModal") && !$("#groupInfoModal").classList.contains("hidden") && groupInfoId === gid) await renderGroupInfo();
+    if (gcState.groupId === gid) {
+      const g = groupsCache.find((x) => x.id === gid);
+      if (g) {
+        if ($("#gcTitle")) $("#gcTitle").textContent = `${g.name} · ${gcState.chatId === MAIN_CHAT_ID ? "群聊" : groupChatName(gid, gcState.chatId)}`;
+        if ($("#gcMeta")) $("#gcMeta").textContent = `${[...new Set([...(g.members || []), g.leader].filter(Boolean))].length} 名成员 · ${g.description || "团队群聊"}`;
+      }
+    }
+    if ($("#view-sessions")?.classList.contains("active")) loadSessions().catch(() => {});
+  } catch {}
+}
+async function renderGroupInfo() {
+  const box = $("#giBody");
+  if (!box || !groupInfoId) return;
+  try { await loadCompany(); groupsCache = companyData?.groups || []; } catch {}
+  const g = groupsCache.find((x) => x.id === groupInfoId);
+  if (!g) { box.innerHTML = `<div class="board-empty">团队已不存在</div>`; return; }
+  const memberIds = [...new Set([...(g.members || []), g.leader].filter(Boolean))];
+  const skills = g.skills || [], workflows = g.workflows || [], overrides = g.modelOverrides || {};
+  const chatN = (groupChatsCache || []).filter((c) => c.groupId === g.id).length;
+  const stat = (label, value) => `<div class="gi-stat"><span>${esc(label)}</span><b>${esc(value)}</b></div>`;
+  const roleOf = (emp) => (companyData?.roles || []).find((r) => r.id === emp.role)?.label || emp.role || "员工";
+  // 当前会话下每个成员的生效模型（会话 > 团队 > 员工 > 默认），只读展示
+  const resolved = {};
+  if (memberIds.length) {
+    await Promise.all(memberIds.map(async (id) => {
+      try {
+        const qs = new URLSearchParams({ employeeId: id, groupId: g.id, chatId: gcState.chatId || MAIN_CHAT_ID });
+        resolved[id] = await api(`/api/org/model-resolve?${qs}`);
+      } catch {}
+    }));
+  }
+  const modelLabel = (r) => !r ? "—" : (r.spec ? `${r.provider}/${r.id}` : "Pi 默认");
+  const modelSrc = (r) => !r ? "" : (r.sourceLabel || "默认");
+  const members = memberIds.map((id) => {
+    const emp = empById(id), name = emp?.name || id;
+    const r = resolved[id];
+    const chain = r?.chain?.filter((x) => x.spec).map((x) => x.label).join(" › ") || "未配置任何模型，使用 Pi 启动默认";
+    return `<div class="gi-member ${id === g.leader ? "leader" : ""}"><span class="gi-av">${esc(String(name).slice(0, 1).toUpperCase())}</span><div class="gi-member-meta"><b>${esc(name)}</b><small>${esc(emp ? roleOf(emp) : "未知员工")}${id === g.leader ? " · Leader" : ""}</small><small class="gi-member-model" title="${esc(chain)}"><svg class="icon"><use href="#i-sliders"/></svg>${esc(modelLabel(r))}<em> · ${esc(modelSrc(r))}</em></small></div></div>`;
+  }).join("");
+  const chatOverrideN = (() => {
+    try { return Object.keys((groupChatsCache || []).find((c) => c.groupId === g.id && c.id === (gcState.chatId || MAIN_CHAT_ID))?.modelOverrides || {}).length; }
+    catch { return 0; }
+  })();
+  const chips = (list, empty) => list.length ? list.map((x) => `<span class="gi-chip">${esc(x)}</span>`).join("") : `<span class="gi-empty">${esc(empty)}</span>`;
+  box.innerHTML = `
+    <div class="gi-hero"><span class="gi-hero-icon">${icon("briefcase")}</span>
+      <div class="gi-hero-main"><h3>${esc(g.name || g.id)}</h3><p>${esc(g.description || "暂无职责说明")}</p></div>
+      <span class="gi-hero-badge">${chatN} 条群聊会话</span>
+    </div>
+    <div class="gi-stats">${stat("成员", `${memberIds.length} 人`)}${stat("Leader", g.leader ? empName(g.leader) : "未指派")}${stat("技能", `${skills.length} 项`)}${stat("工作流", `${workflows.length} 个`)}</div>
+    <div class="gi-section"><div class="gi-sec-head"><b>成员</b><span>${memberIds.length} 人 · 团队级 ${Object.keys(overrides).length} 人覆盖</span></div><div class="gi-members">${members || `<div class="gi-empty">暂无成员</div>`}</div></div>
+    <div class="gi-section"><div class="gi-sec-head"><b>成员模型 · 本会话</b><span>${chatOverrideN ? `本会话已覆盖 ${chatOverrideN} 人` : "沿用团队 / 员工配置"}</span></div>
+      <div class="gi-model-note"><svg class="icon"><use href="#i-info"/></svg>上面每个成员卡片里显示的就是本会话当前生效的模型与来源。在此修改只作用于这个群聊会话，不影响组织里的员工设置。</div>
+      <button class="btn btn-sm gi-model-btn" onclick="openChatModelFromInfo()"><svg class="icon"><use href="#i-sliders"/></svg>设置本会话成员模型</button>
+    </div>
+    <div class="gi-section"><div class="gi-sec-head"><b>能力配置</b><span>仅在群聊 / SOP 场景生效</span></div>
+      <div class="gi-kv"><span>团队专属技能</span><div class="gi-chips">${chips(skills, "未配置")}</div></div>
+      <div class="gi-kv"><span>团队工作流</span><div class="gi-chips">${chips(workflows, "未配置")}</div></div>
+    </div>`;
+}
 
 // ---------- 团队群聊（群模式）----------
 /** 把群聊卡片挂载到指定宿主；host = modal（弹层）| session（会话中心右栏） */
@@ -6094,6 +6548,7 @@ function closeGroupChat() {
   closeSopStart();
   gcCloseFiles();
   gcClearRunBar();
+  gcSopState.collapsed = true; // 关闭时收起工作台抽屉，下次打开不残留
   mentionHide();
   refHide();
   const gid = gcState.groupId;
@@ -6156,12 +6611,18 @@ function gcStartStreamReply(taskId, name, replyTo = "") {
   return wrap;
 }
 
+/** 「正在回应」标签文案：有当前工具就显示具体动作，否则回落到通用状态 */
+function gcStreamTagHtml(taskId) {
+  const r = taskId && gcRuns.get(taskId);
+  const label = r?.tool && !r.finishedAt ? `正在执行 ${gcToolLabel(r.tool)}…` : "正在回应";
+  return `${label} <span class="gc-stream-cursor"></span>`;
+}
 /** 把流式文本追加到占位气泡（首帧时去掉打字动画，改为光标） */
 function gcAppendStreamDelta(taskId, delta, final = false) {
   const wrap = gcPendingReplies.get(taskId);
   if (!wrap || !delta) return;
   const tag = wrap.querySelector(".gc-stream-tag");
-  if (tag) { tag.classList.add("typing"); tag.innerHTML = "正在回应 <span class=\"gc-stream-cursor\"></span>"; }
+  if (tag && !tag.classList.contains("err")) { tag.classList.add("typing"); tag.innerHTML = gcStreamTagHtml(taskId); }
   const textEl = wrap.querySelector(".gc-msg-text");
   if (textEl) {
     // final=true 表示非流式桥接在 message_end 一次给出的完整文本，直接替换；
@@ -6198,10 +6659,11 @@ function gcFinalizeStreamReply(msg) {
   wrap.innerHTML = `
     <div class="gc-avatar">${esc(String(name).slice(0, 1).toUpperCase())}</div>
     <div class="gc-msg-main">
-      <div class="gc-msg-head"><b>${esc(name)}</b><span class="gc-reply-tag">${icon("sparkle")}回应</span><span class="gc-msg-time">${fmtTime(msg.createdAt)}</span></div>
+      <div class="gc-msg-head"><b>${esc(name)}</b><span class="gc-reply-tag">${icon("sparkle")}回应</span><span class="gc-msg-time">${fmtTime(msg.createdAt)}</span>${body.trim() ? `<button class="msg-ext-btn msg-summary-btn" data-summary-role="group" onclick="manualSummary(this)" title="对这条回应单独生成精简结论（会额外消耗 token）">${icon("sparkle")}精简</button>` : ""}</div>
       <div class="gc-msg-body"><div class="gc-msg-text">${richMessage(body)}</div></div>
       ${usageLine}
     </div>`;
+  if (body.trim()) wrap.dataset.rawText = body.slice(0, 20000);
   gcPendingReplies.delete(msg.ref);
   gcScroll();
   if (gcState.groupId && gcSummaryEnabled(gcState.groupId)) gcRenderSummary(wrap, body);
@@ -6226,10 +6688,11 @@ function gcAppendMessage(m, scroll = true, allowSummary = false) {
   wrap.innerHTML = `
     <div class="gc-avatar">${esc(String(name).slice(0, 1).toUpperCase())}</div>
     <div class="gc-msg-main">
-      <div class="gc-msg-head"><b>${esc(name)}</b>${isReply ? `<span class="gc-reply-tag">${icon("sparkle")}回应</span>` : ""}<span class="gc-msg-time">${fmtTime(m.createdAt)}</span></div>
+      <div class="gc-msg-head"><b>${esc(name)}</b>${isReply ? `<span class="gc-reply-tag">${icon("sparkle")}回应</span>` : ""}<span class="gc-msg-time">${fmtTime(m.createdAt)}</span>${(isReply && !mine && body.trim()) ? `<button class="msg-ext-btn msg-summary-btn" data-summary-role="group" onclick="manualSummary(this)" title="对这条回应单独生成精简结论（会额外消耗 token）">${icon("sparkle")}精简</button>` : ""}</div>
       <div class="gc-msg-body"><div class="gc-msg-text">${richMessage(body)}</div></div>
       ${usageLine}
     </div>`;
+  if (isReply && !mine && body.trim()) wrap.dataset.rawText = body.slice(0, 20000);
   box.appendChild(wrap);
   if (scroll) gcScroll();
   // 精简总结：仅对实时新到的员工回应生成，历史消息不总结（避免一次性大量 token）
@@ -6243,16 +6706,62 @@ function gcScroll() { const box = $("#gcMessages"); if (box) box.scrollTop = box
 function gcAppendSopEvent(m, scroll = true) {
   const box = $("#gcMessages");
   if (!box) return;
-  const labels = { start: "流程启动", step_start: "阶段开始", step_done: "阶段完成", retry: "重新执行", stop: "流程终止", done: "流程完成", blocked: "流程暂停", skip: "阶段跳过" };
+  const labels = { start: "流程启动", step_start: "阶段开始", step_done: "阶段完成", retry: "重新执行", revision: "调整重跑", stop: "流程终止", done: "流程完成", blocked: "流程暂停", skip: "阶段跳过" };
   const kind = m.sopEvent || "";
   const wrap = document.createElement("div");
   wrap.className = `gc-sop-event ${kind}`;
+  const runId = String(m.sopRunId || m.ref || "");
   wrap.innerHTML = `
     <div class="gc-sop-event-head"><svg class="icon"><use href="#i-layers"/></svg><b>${esc(labels[kind] || "SOP 事件")}</b><span class="gc-msg-time">${fmtTime(m.createdAt)}</span></div>
-    <div class="gc-sop-event-body">${esc(String(m.body || ""))}</div>`;
+    <div class="gc-sop-event-body">${esc(String(m.body || ""))}</div>
+    ${kind === "done" && runId ? `<div class="gc-sop-artifacts" data-run="${esc(runId)}"><div class="gc-sop-art-hint"><svg class="icon"><use href="#i-file"/></svg> 正在整理产物…</div></div>` : ""}`;
   box.appendChild(wrap);
   if (scroll) gcScroll();
+  // 完成事件：异步加载真实产物，渲染成可点击卡片
+  if (kind === "done" && runId) gcLoadSopArtifacts(wrap.querySelector(".gc-sop-artifacts"), runId);
 }
+
+/** 加载某条 SOP 的产物清单并渲染 */
+async function gcLoadSopArtifacts(el, runId) {
+  if (!el) return;
+  try {
+    const d = await api(`/api/sop/artifacts?runId=${encodeURIComponent(runId)}`);
+    const arts = d.artifacts || [];
+    if (!arts.length) { el.innerHTML = `<div class="gc-sop-art-empty">本次流程未产生文件产物</div>`; return; }
+    el.innerHTML = `
+      <div class="gc-sop-art-head"><svg class="icon"><use href="#i-file"/></svg><b>流程产物</b><span>${arts.length} 个文件 · 点击查看</span></div>
+      <div class="gc-sop-art-grid">${arts.map((a, i) => `
+        <button class="gc-sop-art-item" onclick="gcOpenArtifact('${esc(runId)}',${i})" title="${esc(a.path)}">
+          <span class="gc-sop-art-ico"><svg class="icon"><use href="#i-file"/></svg></span>
+          <span class="gc-sop-art-info"><b>${esc(a.name)}</b><em>${esc(a.step || a.assignee || "产物")} · ${esc(formatBytes(a.size))}</em></span>
+          <svg class="icon gc-sop-art-open"><use href="#i-external"/></svg>
+        </button>`).join("")}</div>`;
+    el._artifacts = arts;
+  } catch (e) {
+    el.innerHTML = `<div class="gc-sop-art-empty">产物加载失败：${esc(e.message)}</div>`;
+  }
+}
+
+/** 打开产物预览弹窗：runId + 清单序号，避免把路径暴露在 onclick 里 */
+async function gcOpenArtifact(runId, idx) {
+  const cards = document.querySelectorAll(".gc-sop-artifacts");
+  let art = null;
+  for (const el of cards) { if ((el._artifacts || [])[idx] && el.dataset.run === runId) { art = el._artifacts[idx]; break; } }
+  if (!art) { toast("产物已失效，请刷新群聊", "err"); return; }
+  try {
+    const q = new URLSearchParams({ runId, path: art.path });
+    const d = await api(`/api/sop/artifact?${q}`);
+    $("#artifactTitle").textContent = d.name;
+    $("#artifactMeta").textContent = `${formatBytes(d.size)} · ${art.step || art.assignee || "SOP 产物"} · ${d.path}`;
+    $("#artifactHint").textContent = `只读 · ${d.path}`;
+    const body = $("#artifactBody");
+    const isMd = (d.ext || "") === ".md";
+    body.innerHTML = isMd ? `<div class="artifact-render">${richMessage(d.text) || `<pre>${esc(d.text)}</pre>`}</div>`
+      : `<pre class="artifact-code">${esc(d.text)}</pre>`;
+    $("#artifactModal").classList.remove("hidden");
+  } catch (e) { toast(e.message, "err"); }
+}
+function closeArtifactModal() { $("#artifactModal").classList.add("hidden"); }
 
 async function gcSend() {
   if (!gcState.groupId) return;
@@ -6310,6 +6819,208 @@ let gcFilesTasks = [];   // 当前群聊会话最近的任务
 let gcFilesTaskId = "";  // 选中的任务
 let gcFilesFile = "";    // 选中任务的执行会话文件（决定工作区根目录）
 let gcFilesRel = "";     // 当前浏览目录
+
+/* ===== 群聊侧栏：执行记录 / 产物（子会话的独立视图） ===== */
+let gcSideTab = "history";
+let gcSideRuns = [];
+let gcSideRunId = "";
+
+function gcOpenSide(tab) {
+  const panel = $("#gcSidePanel"), scrim = $("#gcSideScrim");
+  if (!panel) return;
+  gcCloseFiles();
+  // 两个抽屉都从右侧滑入：打开历史/产物时先收起工作台，避免层叠遮挡
+  if (!gcSopState.collapsed) { gcSopState.collapsed = true; gcSopRender(); }
+  gcSideTab = tab || "history";
+  panel.classList.add("open");
+  scrim?.classList.remove("hidden");
+  $("#groupChatCard")?.classList.add("gc-side-open");
+  gcSwitchSide(gcSideTab);
+}
+function gcCloseSide() {
+  $("#gcSidePanel")?.classList.remove("open");
+  $("#gcSideScrim")?.classList.add("hidden");
+  $("#groupChatCard")?.classList.remove("gc-side-open");
+}
+function gcSwitchSide(tab) {
+  gcSideTab = tab;
+  $$("#gcSideTabs .gc-side-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  $("#gcSideTitle").textContent = tab === "history" ? "执行记录" : "产物";
+  $("#gcSideSub").textContent = tab === "history" ? "员工会话与执行步骤 · 只读" : "本群流程产出文件 · 点击查看";
+  if (tab === "history") gcLoadSideHistory();
+  else gcLoadSideArtifacts();
+}
+/** 拉取该群+会话的全部 SOP 运行 */
+async function gcEnsureSideRuns(force = false) {
+  if (!force && gcSideRuns.length) return gcSideRuns;
+  const body = $("#gcSideBody");
+  if (!gcState.groupId) return [];
+  try {
+    const q = new URLSearchParams({ chatId: gcState.chatId || MAIN_CHAT_ID });
+    const d = await api(`/api/org/groups/${encodeURIComponent(gcState.groupId)}/sop/runs?${q}`);
+    gcSideRuns = d.runs || [];
+  } catch (e) {
+    if (body) body.innerHTML = `<div class="gc-side-empty">加载失败：${esc(e.message)}</div>`;
+    gcSideRuns = [];
+  }
+  return gcSideRuns;
+}
+const GC_RUN_STATUS = { running: "进行中", blocked: "已暂停", done: "已完成", stopped: "已终止" };
+/** 执行记录：左侧历史运行列表 + 右侧步骤时间线 */
+async function gcLoadSideHistory() {
+  const body = $("#gcSideBody");
+  if (!body) return;
+  body.innerHTML = `<div class="gc-side-loading">加载执行记录…</div>`;
+  const runs = await gcEnsureSideRuns(true);
+  if (!runs.length) {
+    body.innerHTML = `<div class="gc-side-empty"><svg class="icon"><use href="#i-activity"/></svg><b>还没有执行记录</b><span>启动 SOP 或 @ 成员执行任务后，这里会记录每次运行</span></div>`;
+    return;
+  }
+  if (!runs.some((r) => r.id === gcSideRunId)) gcSideRunId = runs[0].id;
+  body.innerHTML = `
+    <div class="gc-hist-layout">
+      <div class="gc-hist-list" id="gcHistList">${runs.map((r) => gcHistRunItem(r)).join("")}</div>
+      <div class="gc-hist-detail" id="gcHistDetail"></div>
+    </div>`;
+  $$("#gcHistList .gc-hist-run").forEach((el) => el.addEventListener("click", () => {
+    gcSideRunId = el.dataset.run;
+    $$("#gcHistList .gc-hist-run").forEach((x) => x.classList.toggle("active", x.dataset.run === gcSideRunId));
+    gcRenderHistDetail();
+  }));
+  gcRenderHistDetail();
+}
+function gcHistRunItem(r) {
+  const n = (r.steps || []).length;
+  const done = (r.steps || []).filter((s) => s.status === "done").length;
+  const st = GC_RUN_STATUS[r.status] || r.status;
+  return `<button class="gc-hist-run ${r.id === gcSideRunId ? "active" : ""}" data-run="${esc(r.id)}">
+    <span class="gc-hist-run-top"><b>${esc(r.templateName || "SOP 流程")}</b><span class="gc-hist-st ${esc(r.status)}">${esc(st)}</span></span>
+    <span class="gc-hist-goal">${esc(r.goal || "（无目标）")}</span>
+    <span class="gc-hist-run-meta"><svg class="icon"><use href="#i-clock"/></svg>${esc(fmtTime(r.createdAt))} · ${done}/${n} 阶段</span>
+  </button>`;
+}
+function gcRenderHistDetail() {
+  const el = $("#gcHistDetail");
+  if (!el) return;
+  const run = gcSideRuns.find((r) => r.id === gcSideRunId);
+  if (!run) { el.innerHTML = `<div class="gc-side-empty">选择左侧一次运行</div>`; return; }
+  const steps = run.steps || [];
+  el.innerHTML = `
+    <div class="gc-hist-detail-head">
+      <div><b>${esc(run.templateName || "SOP 流程")}</b><span>${esc(run.goal || "")}</span></div>
+      <span class="gc-hist-st ${esc(run.status)}">${esc(GC_RUN_STATUS[run.status] || run.status)}</span>
+    </div>
+    ${run.revision ? `<div class="gc-hist-revision"><svg class="icon"><use href="#i-refresh"/></svg><span>调整重跑 · 基于 ${esc(String(run.revision.basedOnRunId).slice(-8))} · ${esc(run.revision.note)}</span></div>` : ""}
+    <div class="gc-hist-steps">${steps.map((s, i) => gcHistStepHtml(s, i)).join("")}</div>
+    ${run.artifacts?.length ? `<div class="gc-hist-art"><b>本次产物（${run.artifacts.length}）</b>${run.artifacts.map((a) => `<button class="gc-hist-art-item" data-path="${esc(a.path)}"><svg class="icon"><use href="#i-file"/></svg>${esc(a.name)}</button>`).join("")}</div>` : ""}
+    <div class="gc-hist-actions">
+      ${run.status === "running"
+        ? `<span class="gc-hist-hint">流程进行中，结束后可继续调整</span>`
+        : `<button class="btn primary btn-sm" onclick="openSopRevise('${esc(run.id)}')"><svg class="icon"><use href="#i-refresh"/></svg>继续调整</button><span class="gc-hist-hint">保留本次记录，让员工基于结果修改</span>`}
+    </div>`;
+  // 让产物按钮能按路径直接打开（gcOpenArtifact 原按序号取，这里按路径查）
+  el.querySelectorAll(".gc-hist-art-item").forEach((b) => {
+    b.addEventListener("click", () => gcOpenArtifactByPath(run.id, b.dataset.path));
+  });
+}
+
+/** 基于某次历史执行发起「调整重跑」：原记录不动，新流程从选定阶段继续 */
+let sopReviseRunId = "";
+function openSopRevise(runId) {
+  const run = gcSideRuns.find((r) => r.id === runId);
+  const modal = $("#sopReviseModal");
+  if (!run || !modal) return;
+  sopReviseRunId = runId;
+  $("#sopReviseSub").textContent = `${run.templateName || "SOP 流程"} · ${run.goal || "无目标"}`;
+  const arts = (run.artifacts || []).length;
+  $("#sopReviseBase").innerHTML = `<b>原记录</b><span>${esc(fmtTime(run.createdAt))} · ${esc(GC_RUN_STATUS[run.status] || run.status)} · ${arts} 个产物 · ${(run.steps || []).length} 个阶段</span>`;
+  const steps = run.steps || [];
+  const sel = $("#sopReviseFrom");
+  if (sel) {
+    sel.innerHTML = steps.map((s, i) => `<option value="${i}">阶段 ${i + 1} · ${esc(s.name)}${s.status === "done" ? "（已完成，将重做）" : ""}</option>`).join("");
+    sel.value = String(Math.max(0, steps.length - 1));
+  }
+  $("#sopReviseNote").value = "";
+  modal.classList.remove("hidden");
+  setTimeout(() => $("#sopReviseNote")?.focus(), 0);
+}
+function closeSopRevise() { $("#sopReviseModal")?.classList.add("hidden"); }
+async function submitSopRevise() {
+  const note = String($("#sopReviseNote")?.value || "").trim();
+  if (note.length < 2) { toast("请填写调整要求，员工才知道要改什么", "warn"); $("#sopReviseNote")?.focus(); return; }
+  if (!sopReviseRunId || !gcState.groupId) return;
+  const btn = $("#sopReviseOk");
+  if (btn?.disabled) return;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api(`/api/org/groups/${encodeURIComponent(gcState.groupId)}/sop/revise`, {
+      method: "POST",
+      body: JSON.stringify({
+        unlocked: true, runId: sopReviseRunId,
+        fromStep: Number($("#sopReviseFrom")?.value || 0),
+        note, chatId: gcState.chatId || MAIN_CHAT_ID,
+      }),
+    });
+    closeSopRevise();
+    toast("已发起调整重跑，可在流程工作台查看", "ok");
+    gcSideRunId = r.run?.id || gcSideRunId;
+    await gcLoadSideHistory();
+    if (r.runs) { syncSopRuns(r.runs); gcSopRender(); }
+  } catch (e) { toast(e.message, "err"); }
+  finally { if (btn) btn.disabled = false; }
+}
+
+function gcHistStepHtml(s, i) {
+  const who = empName(s.assignee) || s.assignee || "待分配";
+  const dur = s.startedAt && s.finishedAt ? Math.max(0, Math.round((new Date(s.finishedAt) - new Date(s.startedAt)) / 1000)) : 0;
+  const stateCls = s.status === "done" ? "ok" : s.status === "running" ? "run" : s.status === "blocked" ? "block" : "";
+  const stateTxt = ({ done: "已完成", running: "进行中", blocked: "已暂停", skipped: "已跳过", pending: "待执行" })[s.status] || s.status;
+  return `<div class="gc-hist-step ${stateCls}">
+    <span class="gc-hist-step-no">${s.status === "done" ? "✓" : i + 1}</span>
+    <div class="gc-hist-step-main">
+      <div class="gc-hist-step-top"><b>${esc(s.name)}</b><span>${esc(stateTxt)}${dur ? ` · ${dur}s` : ""}</span></div>
+      <div class="gc-hist-step-meta">${esc(who)}${s.role ? ` · ${esc(s.role)}` : ""}${s.model ? ` · ${esc(s.model)}` : ""}${s.attempt > 1 ? ` · 第${s.attempt}次` : ""}</div>
+      ${s.result ? `<div class="gc-hist-step-result">${esc(String(s.result).replace(/\s+/g, " ").slice(0, 260))}</div>` : ""}
+      ${s.sessionFile ? `<button class="gc-hist-step-open" onclick='openTaskSession(${JSON.stringify(s.sessionFile)},${JSON.stringify("任务 · " + s.name)},"popup")'>查看会话</button>` : ""}
+    </div>
+  </div>`;
+}
+/** 产物视图：按 SOP 流程聚合所有产物（修复截图4按单任务工作区过滤看不到产物的问题） */
+async function gcLoadSideArtifacts() {
+  const body = $("#gcSideBody");
+  if (!body) return;
+  body.innerHTML = `<div class="gc-side-loading">加载产物…</div>`;
+  const runs = await gcEnsureSideRuns(true);
+  const all = [];
+  for (const r of runs) for (const a of (r.artifacts || [])) all.push({ ...a, runId: r.id, runName: r.templateName });
+  if (!all.length) {
+    body.innerHTML = `<div class="gc-side-empty"><svg class="icon"><use href="#i-file"/></svg><b>本群还没有产物</b><span>员工在流程中产出的文件会汇总到这里</span></div>`;
+    return;
+  }
+  body.innerHTML = `
+    <div class="gc-art-banner"><svg class="icon"><use href="#i-file"/></svg><b>${all.length} 个产物</b><span>来自 ${runs.filter((r) => r.artifacts?.length).length} 次流程 · 点击查看内容</span></div>
+    <div class="gc-art-list">${all.map((a) => `
+      <button class="gc-art-item" onclick="gcOpenArtifactByPath('${esc(a.runId)}','${esc(a.path)}')">
+        <span class="gc-art-ico"><svg class="icon"><use href="#i-file"/></svg></span>
+        <span class="gc-art-info"><b>${esc(a.name)}</b><em>${esc(a.runName || "流程")} · ${esc(a.step || a.assignee || "")} · ${esc(formatBytes(a.size))}</em></span>
+        <svg class="icon gc-art-open"><use href="#i-external"/></svg>
+      </button>`).join("")}</div>`;
+}
+/** 按 runId + 路径打开产物（执行记录面板用） */
+async function gcOpenArtifactByPath(runId, path) {
+  try {
+    const q = new URLSearchParams({ runId, path });
+    const d = await api(`/api/sop/artifact?${q}`);
+    $("#artifactTitle").textContent = d.name;
+    $("#artifactMeta").textContent = `${formatBytes(d.size)} · ${d.path}`;
+    $("#artifactHint").textContent = `只读 · ${d.path}`;
+    const body = $("#artifactBody");
+    const isMd = (d.ext || "") === ".md";
+    body.innerHTML = isMd ? `<div class="artifact-render">${richMessage(d.text) || `<pre>${esc(d.text)}</pre>`}</div>`
+      : `<pre class="artifact-code">${esc(d.text)}</pre>`;
+    $("#artifactModal").classList.remove("hidden");
+  } catch (e) { toast(e.message, "err"); }
+}
 
 function gcToggleFiles(ev) {
   const pop = $("#gcFiles");
@@ -6463,15 +7174,27 @@ async function gcFilesShowDiff(rel, name) {
 }
 
 // ---------- 群聊执行状态条（进行中常驻，完成 5 秒后自动收起） ----------
-const gcRuns = new Map(); // taskId -> { groupId, chatId, assignee, title, startedAt, tools, finishedAt, ok }
+const gcRuns = new Map(); // taskId -> { groupId, chatId, assignee, title, startedAt, tools, tool, toolAt, finishedAt, ok }
 const GC_RUN_STALE_MS = 20 * 60 * 1000;
 let gcRunTick = null;
+// 工具名 → 中文动作，让「正在做什么」一眼可读（未列出的用原工具名）
+const GC_TOOL_LABELS = {
+  bash: "执行命令", read: "读取文件", write: "写入文件", edit: "编辑文件",
+  grep: "搜索内容", find: "查找文件", ls: "列出目录", glob: "匹配文件",
+  web_fetch: "抓取网页", web_search: "网络搜索", http: "网络请求",
+  browser: "操作浏览器", think: "思考分析", todo: "更新待办",
+};
+function gcToolLabel(name) {
+  const n = String(name || "").trim();
+  if (!n) return "";
+  return GC_TOOL_LABELS[n.toLowerCase()] || n;
+}
 function gcRunStart(d) {
   if (!d?.taskId || !d.groupId) return;
   if (!gcRuns.has(d.taskId)) {
     gcRuns.set(d.taskId, {
       groupId: d.groupId, chatId: d.chatId || MAIN_CHAT_ID, assignee: d.assignee || "",
-      title: "", startedAt: Date.now(), tools: 0, finishedAt: 0, ok: true,
+      title: "", startedAt: Date.now(), tools: 0, tool: "", toolAt: 0, finishedAt: 0, ok: true,
     });
   }
   gcRunRender();
@@ -6479,7 +7202,17 @@ function gcRunStart(d) {
 function gcRunTool(d) {
   const r = d?.taskId && gcRuns.get(d.taskId);
   if (!r || r.finishedAt) return;
-  r.tools += 1;
+  if (d.phase === "start") {
+    r.tools += 1;
+    r.tool = d.name || "";
+    r.toolAt = Date.now();
+  }
+  // 把当前工具同步到「正在回应」气泡，让用户看到具体在做什么，不再像卡死
+  const wrap = gcPendingReplies.get(d.taskId);
+  if (wrap?.isConnected && r.tool) {
+    const tag = wrap.querySelector(".gc-stream-tag");
+    if (tag && !tag.classList.contains("err")) { tag.classList.add("typing"); tag.innerHTML = gcStreamTagHtml(d.taskId); }
+  }
   gcRunRender();
 }
 function gcRunFinish(taskId, ok = true) {
@@ -6500,7 +7233,7 @@ async function gcRestoreRunBar() {
       if (t.status !== "doing" || t.groupId !== gid || (t.chatId || MAIN_CHAT_ID) !== cid) return;
       if (gcRuns.has(t.id)) return;
       const ts = Date.parse(t.startedAt || t.updatedAt || t.createdAt || "") || Date.now();
-      gcRuns.set(t.id, { groupId: gid, chatId: cid, assignee: t.assignee || "", title: t.title || "", startedAt: ts, tools: 0, finishedAt: 0, ok: true });
+      gcRuns.set(t.id, { groupId: gid, chatId: cid, assignee: t.assignee || "", title: t.title || "", startedAt: ts, tools: 0, tool: "", toolAt: 0, finishedAt: 0, ok: true });
     });
     gcRunRender();
   } catch {}
@@ -6532,9 +7265,17 @@ function gcRunRender() {
   bar.classList.remove("hidden");
   bar.classList.toggle("done", !!r.finishedAt && r.ok);
   bar.classList.toggle("failed", !!r.finishedAt && !r.ok);
-  $("#gcRunText").textContent = r.finishedAt
-    ? `${name} 已${r.ok ? "完成" : "结束"}回应 · 用时 ${dur}`
-    : `${name} 正在回应${r.title ? `「${r.title}」` : ""}`;
+  // 正在执行给出具体动作 + 最近心跳，避免长任务看起来像卡死
+  let text;
+  if (r.finishedAt) {
+    text = `${name} 已${r.ok ? "完成" : "结束"}回应 · 用时 ${dur}`;
+  } else if (r.tool) {
+    const since = r.toolAt ? `（${gcRunElapsed(Date.now() - r.toolAt)}前更新）` : "";
+    text = `${name} 正在执行 ${gcToolLabel(r.tool)}${since}`;
+  } else {
+    text = `${name} 正在回应${r.title ? `「${r.title}」` : ""}`;
+  }
+  $("#gcRunText").textContent = text;
   $("#gcRunMeta").textContent = `${r.tools} 次工具 · ${dur}` + (running.length > 1 ? ` · 另有 ${running.length - 1} 个任务` : "");
   const openBtn = $("#gcRunOpen");
   if (openBtn) openBtn.onclick = () => viewTask(id);
@@ -6580,13 +7321,32 @@ function gcSopToggle() {
   gcSopRender();
 }
 
+/** 迷你条：摘要始终跟随当前流程，抽屉收起时也能看到进度（不占聊天区高度） */
+function gcSopRenderMini(run) {
+  const summaryEl = $("#gcSopMiniSummary"), progEl = $("#gcSopMiniProg");
+  const miniEl = $("#gcSopMini");
+  const done = run ? run.steps.filter((s) => s.status === "done").length : 0;
+  if (summaryEl) {
+    summaryEl.textContent = run
+      ? `${run.templateName}${run.source === "dynamic" ? " · AI 编排" : ""} · ${run.goal || "（未填写目标）"}${run.status === "blocked" ? " · 已暂停" : ""}`
+      : "未启用 SOP · 点击展开启动流程";
+    summaryEl.title = summaryEl.textContent;
+  }
+  if (progEl) progEl.textContent = run ? `${done}/${run.steps.length}` : "";
+  if (miniEl) miniEl.title = run ? "展开流程工作台（查看详情 / 推进阶段）" : "展开流程工作台（启动 SOP / AI 编排）";
+}
+
 function gcSopRender() {
   const panel = $("#gcSopPanel");
   if (!panel) return;
-  panel.classList.toggle("collapsed", gcSopState.collapsed);
-  const toggleBtn = $("#gcSopToggleBtn");
-  if (toggleBtn) toggleBtn.querySelector("use")?.setAttribute("href", gcSopState.collapsed ? "#i-chevron" : "#i-chevron");
-  if (toggleBtn) toggleBtn.style.transform = gcSopState.collapsed ? "rotate(-90deg)" : "rotate(90deg)";
+  panel.classList.toggle("open", !gcSopState.collapsed);
+  $("#groupChatCard")?.classList.toggle("gc-sop-drawer-open", !gcSopState.collapsed);
+  const scrim = $("#gcSopScrim");
+  if (scrim) scrim.classList.toggle("hidden", gcSopState.collapsed);
+  const miniEl = $("#gcSopMini");
+  if (miniEl) miniEl.classList.toggle("hidden", !gcSopState.collapsed); // 抽屉展开时收起迷你条，避免两个标题重复
+  const miniArrow = miniEl?.querySelector(".gc-sop-mini-arrow");
+  if (miniArrow) miniArrow.style.transform = gcSopState.collapsed ? "rotate(-90deg)" : "rotate(90deg)";
 
   // 多流程切换条：仅在进行中流程 >= 1 时显示，当前选中的高亮
   const tabsEl = $("#gcSopTabs");
@@ -6610,52 +7370,171 @@ function gcSopRender() {
   const run = gcSopState.run;
   const nameEl = $("#gcSopName"), descEl = $("#gcSopDesc"), progEl = $("#gcSopProgress");
   const actionsEl = $("#gcSopActions"), stepsEl = $("#gcSopSteps"), detailEl = $("#gcSopDetail");
+  const traceEl = $("#gcSopTrace");
   if (!run) {
+    gcSopRenderMini(null);
     nameEl.textContent = "未启用 SOP";
     descEl.textContent = "按标准流程推进群内协作";
     progEl.innerHTML = "";
-    actionsEl.innerHTML = `<button class="btn ghost btn-sm" onclick="openSopStart()"><svg class="icon"><use href="#i-layers"/></svg>启动 SOP</button>`;
-    stepsEl.innerHTML = `<div class="gc-sop-empty">选一个流程模板并填写目标，系统会自动按阶段派活、回写群聊并流转到下一步。</div>`;
+    actionsEl.innerHTML = `<button class="btn ghost btn-sm" onclick="openSopStart('template')"><svg class="icon"><use href="#i-layers"/></svg>启动 SOP</button>`
+      + `<button class="btn ghost btn-sm" onclick="openSopStart('plan')" title="AI 自动拆解目标并组队"><svg class="icon"><use href="#i-zap"/></svg>AI 编排</button>`;
+    stepsEl.innerHTML = `<div class="gc-sop-empty">选一个流程模板，或用「AI 编排」让 AI 自动拆解目标、组队执行。</div>`;
     detailEl.innerHTML = "";
+    if (traceEl) traceEl.innerHTML = "";
     return;
   }
+  gcSopRenderMini(run);
 
   const doneCount = run.steps.filter((s) => s.status === "done").length;
   const pct = Math.round((doneCount / Math.max(1, run.steps.length)) * 100);
   const statusLabel = { done: " · 已完成", stopped: " · 已终止", blocked: " · 已暂停" }[run.status] || "";
-  nameEl.textContent = `${run.templateName}${statusLabel}`;
+  // 模板名本身已是「AI 编排」时不再重复挂同名徽标，只保留带模型信息的 title
+  const srcBadge = run.source === "dynamic" && !/AI\s*编排/.test(run.templateName || "")
+    ? ` <span class="gc-sop-ai-badge" title="${esc(run.plannedBy ? `由 ${run.plannedBy} 编排` : "AI 编排")}${run.planNote ? ` · ${esc(run.planNote)}` : ""}">AI 编排</span>` : "";
+  nameEl.innerHTML = `${esc(run.templateName)}${srcBadge}${statusLabel}`;
   descEl.textContent = run.goal || "（未填写目标）";
   progEl.innerHTML = `<span>${doneCount}/${run.steps.length}</span><div class="gc-sop-bar-track"><i style="width:${pct}%"></i></div>`;
-  const active = run.status === "running" || run.status === "blocked";
+  const paused = run.status === "blocked";
+  const active = run.status === "running" || paused;
+  // 暂停态给一个明确的「继续」主按钮：休眠/重启中断走断点续跑；阶段失败走重试当前阶段（前序不重跑）。
+  // 同时隐藏「推进」——失败阶段不该被人工确认成完成。
+  const continueBtn = paused
+    ? run.interrupted
+      ? `<button class="btn btn-sm gc-sop-continue-btn" onclick="gcSopAction('resume')" title="从中断的阶段继续执行，已完成阶段不重跑">▶ 继续</button>`
+      : `<button class="btn btn-sm gc-sop-continue-btn" onclick="gcSopAction('retry')" title="重新派活当前失败的阶段，从暂停处继续；已完成阶段不重跑">▶ 继续</button>`
+    : "";
   actionsEl.innerHTML = active
-    ? `<button class="btn ghost btn-sm" onclick="gcSopAction('next')" title="确认当前阶段完成，进入下一步">推进</button>
-       <button class="btn ghost btn-sm" onclick="gcSopAction('retry')" title="重新派活当前阶段">重试</button>
-       <button class="btn ghost btn-sm" onclick="gcSopAction('skip')" title="跳过当前阶段">跳过</button>
+    ? continueBtn
+      + (paused ? "" : `<button class="btn ghost btn-sm" onclick="gcSopAction('next')" title="确认当前阶段完成，进入下一步">推进</button>
+       <button class="btn ghost btn-sm" onclick="gcSopAction('retry')" title="重新派活当前阶段">重试</button>`)
+      + `<button class="btn ghost btn-sm" onclick="gcSopAction('skip')" title="跳过当前阶段">跳过</button>
        <button class="btn ghost btn-sm danger" onclick="gcSopAction('stop')">终止</button>`
     : `<button class="btn ghost btn-sm" onclick="openSopStart()">重新发起</button>`;
 
   stepsEl.innerHTML = run.steps.map((s, i) => {
     const who = empById(s.assignee)?.name || s.assignee || "待分配";
-    const cls = [s.status, i === run.currentStep && active ? "current" : ""].filter(Boolean).join(" ");
+    const cls = [s.status, i === run.currentStep && active ? "current" : "", s.interrupted ? "interrupted" : ""].filter(Boolean).join(" ");
     const warn = s.assigneeMismatch ? `<span class="gc-sop-step-warn" title="${esc(s.assigneeReason || "岗位不匹配")}">!</span>` : "";
+    const stateLabel = s.interrupted ? "已中断" : (SOP_STEP_LABELS[s.status] || s.status);
+    const retryTag = s.attempt > 1 ? `<span class="gc-sop-step-attempt" title="已执行 ${s.attempt} 次">×${s.attempt}</span>` : "";
     return `<button type="button" class="gc-sop-step ${cls}" onclick="gcSopShowStep(${i})" title="${esc(s.name)}">
       <span class="gc-sop-step-no">${s.status === "done" ? "✓" : i + 1}</span>
-      <span class="gc-sop-step-name">${esc(s.name)}${warn}</span>
+      <span class="gc-sop-step-name">${esc(s.name)}${warn}${retryTag}</span>
       <span class="gc-sop-step-who">${esc(who)}</span>
-      <span class="gc-sop-step-state">${SOP_STEP_LABELS[s.status] || s.status}</span>
+      <span class="gc-sop-step-state">${stateLabel}</span>
     </button>`;
   }).join("");
 
   const idx = Number.isInteger(gcSopState.selectedStep) ? gcSopState.selectedStep : run.currentStep;
   const step = run.steps[idx];
   if (step) {
+    const dur = gcSopDuration(step);
+    const meta = [dur ? `耗时 ${dur}` : "", step.model ? `模型 ${esc(step.model)}` : "", step.attempt > 1 ? `第 ${step.attempt} 次` : ""].filter(Boolean).join(" · ");
     detailEl.innerHTML = `
       <div class="gc-sop-detail-head"><b>阶段 ${idx + 1} · ${esc(step.name)}</b><span>${esc(empById(step.assignee)?.name || step.assignee || "待分配")}${step.role ? ` · ${esc(step.role)}` : ""}${step.skill ? ` · /${esc(step.skill)}` : ""}</span></div>
+      ${meta ? `<p class="gc-sop-detail-meta">${meta}</p>` : ""}
+      ${paused && !step.interrupted ? `<p class="gc-sop-detail-pause"><svg class="icon"><use href="#i-alert"/></svg><span>流程已暂停：当前阶段执行失败。</span><b>点右上角「▶ 继续」</b>重新派活本阶段即可往下走（已完成阶段不重跑）；也可跳过或终止。</p>` : ""}
+      ${step.interrupted ? `<p class="gc-sop-detail-warn"><svg class="icon"><use href="#i-alert"/></svg>此阶段因${run.interruptReason === "restart" ? "服务重启" : "休眠"}中断，点「▶ 继续 · 断点续跑」从此处继续（已完成阶段不重跑）</p>` : ""}
       ${step.assigneeMismatch ? `<p class="gc-sop-detail-warn"><svg class="icon"><use href="#i-alert"/></svg>${esc(step.assigneeReason || "岗位未匹配，由群 leader 代执行")}</p>` : ""}
       <p class="gc-sop-detail-instruction">${esc(gcSopInstruction(step, run.goal))}</p>
       ${step.acceptance ? `<p class="gc-sop-detail-accept"><b>验收：</b>${esc(step.acceptance)}</p>` : ""}
       ${step.status === "done" && step.result ? `<details class="gc-sop-result"><summary>查看阶段结论</summary><pre>${esc(String(step.result).slice(0, 4000))}</pre></details>` : ""}`;
   } else detailEl.innerHTML = "";
+
+  // P2：执行轨迹时间线（含「执行中」实时行）
+  if (traceEl) traceEl.innerHTML = gcSopTraceHtml(run);
+  // 有执行中阶段时，每秒只刷新那一行的耗时/工具，不整块重绘
+  const hasLive = run && run.status === "running" && (run.steps || []).some((s) => s.status === "doing");
+  if (hasLive && !gcSopTraceTick) gcSopTraceTick = setInterval(gcSopTickLive, 1000);
+  if (!hasLive && gcSopTraceTick) { clearInterval(gcSopTraceTick); gcSopTraceTick = null; }
+}
+
+/** 步骤耗时：后端算好的 startedAt/finishedAt，前端只做展示格式化 */
+function gcSopDuration(step) {
+  if (!step?.startedAt || !step?.finishedAt) return "";
+  const d = Date.parse(step.finishedAt) - Date.parse(step.startedAt);
+  if (!Number.isFinite(d) || d < 0) return "";
+  return d < 1000 ? `${d}ms` : d < 60000 ? `${(d / 1000).toFixed(1)}s` : `${Math.floor(d / 60000)}m${Math.round((d % 60000) / 1000)}s`;
+}
+
+const SOP_TRACE_META = {
+  start: { label: "启动", cls: "start" }, step_start: { label: "派活", cls: "run" },
+  step_done: { label: "完成", cls: "done" }, step_failed: { label: "失败", cls: "fail" },
+  interrupted: { label: "中断", cls: "warn" }, resumed: { label: "续跑", cls: "run" },
+  retry: { label: "重试", cls: "run" }, revision: { label: "调整重跑", cls: "run" }, blocked: { label: "暂停", cls: "warn" },
+  stopped: { label: "终止", cls: "fail" }, done: { label: "收尾", cls: "done" },
+};
+/** 渲染执行轨迹（老 run 无 trace 时给空提示） */
+function gcSopLiveTraceHtml(run) {
+  // 当前正在执行的阶段：实时插入一条「执行中」虚拟行（不落盘），让轨迹也能看到"现在在干嘛"
+  if (!run || run.status !== "running") return "";
+  const idx = Number.isInteger(run.currentStep) ? run.currentStep : (run.steps || []).findIndex((s) => s.status === "doing");
+  const step = (run.steps || [])[idx];
+  if (!step || step.status !== "doing") return "";
+  const who = empById(step.assignee)?.name || step.assignee || "待分配";
+  // 实时工具：按负责人反查正在跑的gcRuns（SOP 阶段任务也会触发 task_stream_start/task_tool）
+  const live = gcSopLiveState(step);
+  const bits = [`${idx + 1}/${run.steps.length}`, step.name, who, step.model].filter(Boolean).map(esc).join(" · ");
+  const elapsed = step.startedAt ? gcSopElapsed(step.startedAt) : "";
+  return `<li class="gc-sop-trace-item live" data-live="1" data-step="${idx}">
+    <span class="gc-sop-trace-dot"></span>
+    <span class="gc-sop-trace-label">执行中</span>
+    <span class="gc-sop-trace-body"><b>${bits}</b><em class="gc-sop-live-line">${live}${elapsed ? ` · 已耗时 ${esc(elapsed)}` : ""}</em></span>
+    <time>现在</time>
+  </li>`;
+}
+/** 当前阶段的实时状态文案：正在执行 <工具> / 正在回应 */
+function gcSopLiveState(step) {
+  for (const [, r] of gcRuns) {
+    if (r.finishedAt) continue;
+    if (r.assignee && step.assignee && r.assignee === step.assignee) {
+      return r.tool ? `正在执行 ${gcToolLabel(r.tool)}` : "正在回应";
+    }
+  }
+  return "正在回应";
+}
+/** 实时耗时文案（startedAt 至今） */
+function gcSopElapsed(startedAt) {
+  const t = Date.parse(startedAt || "");
+  if (!Number.isFinite(t)) return "";
+  const ms = Math.max(0, Date.now() - t);
+  const s = Math.floor(ms / 1000);
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s` : `${Math.floor(s / 3600)}h${String(Math.floor(s % 3600 / 60)).padStart(2, "0")}m`;
+}
+/** 每秒只刷新轨迹里「执行中」那一行的耗时/工具，避免整块重绘闪烁 */
+function gcSopTickLive() {
+  const box = $("#gcSopTrace");
+  const liveEl = box?.querySelector(".gc-sop-trace-item.live");
+  if (!box || !liveEl) return;
+  const run = gcSopState.run;
+  if (!run || run.status !== "running") return;
+  const idx = Number(liveEl.dataset.step || 0);
+  const step = (run.steps || [])[idx];
+  if (!step || step.status !== "doing") return;
+  const live = gcSopLiveState(step);
+  const elapsed = step.startedAt ? ` · 已耗时 ${gcSopElapsed(step.startedAt)}` : "";
+  const line = liveEl.querySelector(".gc-sop-live-line");
+  if (line) line.textContent = `${live}${elapsed}`;
+}
+/** 渲染执行轨迹（老 run 无 trace 时给空提示） */
+function gcSopTraceHtml(run) {
+  const trace = Array.isArray(run.trace) ? run.trace : [];
+  const live = gcSopLiveTraceHtml(run);
+  if (!trace.length && !live) return `<div class="gc-sop-trace-empty">尚无执行轨迹记录（后续阶段开始后会显示）</div>`;
+  const fmtTime = (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString("zh-CN", { hour12: false }); };
+  const rows = trace.slice().reverse().map((t) => {
+    const m = SOP_TRACE_META[t.event] || { label: t.event, cls: "" };
+    const dur = t.durationMs ? (t.durationMs < 1000 ? `${t.durationMs}ms` : `${(t.durationMs / 1000).toFixed(1)}s`) : "";
+    const bits = [t.stepName, t.actor, t.model, dur].filter(Boolean).map(esc).join(" · ");
+    return `<li class="gc-sop-trace-item ${m.cls}">
+      <span class="gc-sop-trace-dot"></span>
+      <span class="gc-sop-trace-label">${m.label}</span>
+      <span class="gc-sop-trace-body">${bits ? `<b>${bits}</b>` : ""}${t.detail ? `<em>${esc(t.detail)}</em>` : ""}</span>
+      <time>${fmtTime(t.at)}</time>
+    </li>`;
+  }).join("");
+  const total = trace.length + (live ? 1 : 0);
+  return `<details class="gc-sop-trace-box" open><summary>执行轨迹 <span>${total}</span></summary><ul>${live}${rows}</ul></details>`;
 }
 
 /** 展示用：把模板里的 {{goal}} 占位符替换成本次目标（前序结果不在 run 上逐字保存，保留占位说明） */
@@ -6677,7 +7556,8 @@ async function gcSopAction(action) {
   const meta = {
     next: { title: "确认推进", message: "确认当前阶段已完成，进入下一阶段？", okText: "确认推进", tone: "info", icon: "arrow-right" },
     skip: { title: "跳过当前阶段", message: "当前阶段会被标记为「已跳过」，直接进入下一阶段。", okText: "确认跳过", tone: "warn", icon: "alert" },
-    retry: { title: "重新执行当前阶段", message: "会重新派活当前阶段，原阶段结果将被覆盖。", okText: "重新执行", tone: "warn", icon: "refresh" },
+    retry: { title: "继续执行当前阶段", message: "会重新派活当前阶段，原阶段结果将被覆盖；已完成的阶段不会重跑。", okText: "继续", tone: "info", icon: "refresh" },
+    resume: { title: "断点续跑", message: "从被中断的阶段继续执行，之前已完成的阶段不会重跑。", okText: "断点续跑", tone: "info", icon: "refresh" },
     stop: { title: "终止 SOP 流程", message: "流程将停止，后续阶段不再自动执行。", okText: "确认终止", tone: "danger", icon: "x" },
   }[action];
   if (meta && !await appConfirm({ ...meta, subtitle: `群 SOP · ${gcSopState.run?.templateName || ""}`, safe: false })) return;
@@ -6694,23 +7574,314 @@ async function gcSopAction(action) {
   finally { gcSopState.busy = false; }
 }
 
-function openSopStart() {
+function openSopStart(mode = "template") {
   const modal = $("#sopStartModal");
   if (!modal) return;
-  if (!gcSopState.templates.length) {
-    toast("模板还在加载，请稍后再试", "err");
-    gcSopLoad();
-    return;
+  gcSopState.mode = mode === "plan" ? "plan" : "template";
+  gcSopState.plan = null; gcSopState.planRisk = null;
+  switchSopMode(gcSopState.mode);
+  if (gcSopState.mode === "template") {
+    if (!gcSopState.templates.length) {
+      toast("模板还在加载，请稍后再试", "err");
+      gcSopLoad();
+      return;
+    }
+    gcSopState.selectedTpl = gcSopState.selectedTpl || gcSopState.templates[0].id;
+    renderSopTemplates();
+  } else {
+    const pi = $("#planGoalInput");
+    if (pi) pi.value = planGoalSuggestion();
+    loadPlanModelOptions();
+    renderPlanPreview();
+    loadPlanSettings();
   }
-  gcSopState.selectedTpl = gcSopState.selectedTpl || gcSopState.templates[0].id;
-  renderSopTemplates();
   // 自动带入群里最近一条发言作为目标，用户可直接改或留空（服务端也会兜底）
   const goalInput = $("#sopGoalInput");
   if (goalInput) goalInput.value = gcState.lastUserText || "";
   modal.classList.remove("hidden");
-  setTimeout(() => goalInput?.focus(), 80);
+  setTimeout(() => (gcSopState.mode === "plan" ? $("#planGoalInput") : goalInput)?.focus(), 80);
 }
-function closeSopStart() { $("#sopStartModal")?.classList.add("hidden"); }
+function closeSopStart() {
+  $("#sopStartModal")?.classList.add("hidden");
+  clearInterval(planLoadingTimer); // 关闭弹窗时停掉生成状态轮播，避免空转
+  planLoadingTimer = null;
+}
+
+function switchSopMode(mode) {
+  gcSopState.mode = mode === "plan" ? "plan" : "template";
+  $("#sopModeTabs")?.querySelectorAll(".sop-mode-tab").forEach((b) =>
+    b.classList.toggle("active", b.dataset.mode === gcSopState.mode));
+  $("#sopTemplatePane")?.classList.toggle("hidden", gcSopState.mode !== "template");
+  $("#sopPlanPane")?.classList.toggle("hidden", gcSopState.mode !== "plan");
+  $("#sopGoalRow")?.classList.toggle("hidden", gcSopState.mode === "plan");
+  $("#sopPreview")?.classList.toggle("hidden", gcSopState.mode === "plan");
+  const startBtn = $("#sopStartBtn");
+  if (startBtn) {
+    startBtn.classList.toggle("hidden", gcSopState.mode === "plan");
+  }
+  const hint = $("#sopFootHint");
+  if (hint) hint.innerHTML = gcSopState.mode === "plan"
+    ? '<svg class="icon"><use href="#i-zap"/></svg> AI 编排 · 敏感步骤需确认'
+    : '<svg class="icon"><use href="#i-shield"/></svg> 每阶段完成后自动流转';
+}
+
+async function loadPlanSettings() {
+  try {
+    const s = await api("/api/org/sop/plan-settings");
+    const hint = $("#planCostHint");
+    if (hint) hint.textContent = s.confirmSensitive
+      ? `生成后默认直接启动；含敏感操作的步骤需你确认 · 每日上限 ${s.dailyLimit}`
+      : `自动生成并启动（敏感确认已关闭）· 每日上限 ${s.dailyLimit}`;
+  } catch {}
+}
+
+/** AI 编排：只在群内最后发言是「实质任务」时才预填目标，纯确认/@ 招呼一律留空 */
+function planGoalSuggestion() {
+  const raw = String(gcState.lastUserText || "").trim();
+  if (!raw) return "";
+  // 去掉 @某人 前缀后判断
+  const body = raw.replace(/^@[^\s]+\s*/g, "").trim();
+  if (!body || body.length < 12) return "";
+  // 纯确认/寒暄短句，不作为编排目标
+  if (/^(好的|好|收到| ok|okay|嗯|行|可以|明白|了解|同意|确认|谢谢|感谢|是的|对|没问题|辛苦了|已处理|已完成)[。！!~～.\s]*$/i.test(body)) return "";
+  return raw;
+}
+
+/** AI 编排：已配置模型列表（用于指定编排模型），沿用触发器的缓存口径 */
+let planModelOptions = null;
+async function loadPlanModelOptions() {
+  const sel = $("#planModelSelect");
+  if (!sel) return;
+  if (!planModelOptions) {
+    try {
+      const data = await api("/api/models/configured");
+      planModelOptions = (data.providers || []).map((p) =>
+        `<optgroup label="${esc(p.label)}">${(p.models || []).map((m) =>
+          `<option value="${esc(p.id)}|${esc(m.id)}">${esc(m.name || m.id)} · ${esc(p.id)}</option>`).join("")}</optgroup>`).join("");
+    } catch { planModelOptions = ""; }
+  }
+  sel.innerHTML = `<option value="">系统默认（跟随设置）</option>${planModelOptions}`;
+}
+
+/** AI 编排：岗位下拉（内置+自定义岗位，value=岗位id，文案=中文名） */
+let planRoleOptions = null;
+async function loadPlanRoleOptions() {
+  if (planRoleOptions) return planRoleOptions;
+  try {
+    const roles = await api("/api/org/roles");
+    planRoleOptions = (Array.isArray(roles) ? roles : []).map((r) =>
+      ({ id: r.id, label: r.label || r.id }));
+  } catch { planRoleOptions = []; }
+  return planRoleOptions;
+}
+
+let planLoadingTimer = null;
+
+/** 生成计划时的可见状态：按钮转圈 + 预览区骨架/轮播文案，避免"以为卡死" */
+function planSetGenerating(on) {
+  const btn = $("#planGenBtn"), regen = $("#planRegenBtn");
+  for (const b of [btn, regen]) {
+    if (!b) continue;
+    b.disabled = !!on;
+    b.innerHTML = on
+      ? '<span class="plan-spinner"></span>正在生成…'
+      : b === btn
+        ? '<svg class="icon"><use href="#i-zap"/></svg>生成计划'
+        : '<svg class="icon"><use href="#i-refresh"/></svg>重新生成';
+  }
+  clearInterval(planLoadingTimer);
+  planLoadingTimer = null;
+  if (!on) return;
+  const steps = ["正在理解目标…", "正在拆解阶段…", "正在匹配负责人…", "正在校验敏感操作…"];
+  let i = 0;
+  const paint = () => {
+    const el = $("#planLoadingStatus");
+    if (el) el.textContent = steps[i % steps.length];
+    i++;
+  };
+  const box = $("#planPreview");
+  if (box) {
+    box.innerHTML = `<div class="plan-loading">
+      <div class="plan-loading-head"><span class="plan-spinner big"></span><b>AI 正在生成计划</b></div>
+      <p class="plan-loading-status" id="planLoadingStatus">${steps[0]}</p>
+      <div class="plan-skeleton">
+        <div class="plan-skel-card"><i></i><i></i><i></i></div>
+        <div class="plan-skel-card"><i></i><i></i><i></i></div>
+      </div>
+      <p class="plan-loading-tip">模型拆解通常需要几十秒，请保持弹窗打开；结果会自动显示在这里</p>
+    </div>`;
+    box.scrollTop = 0;
+  }
+  i = 1;
+  planLoadingTimer = setInterval(paint, 2400);
+}
+
+/** 调规划器生成计划（不派活），渲染成可编辑卡片 */
+async function generatePlan() {
+  if (gcSopState.busy) return;
+  const goal = String($("#planGoalInput")?.value || "").trim();
+  if (!goal) { toast("请先填写目标", "err"); return; }
+  gcSopState.busy = true;
+  planSetGenerating(true);
+  try {
+    const pick = String($("#planModelSelect")?.value || "");
+    const [provider, modelId] = pick.includes("|") ? pick.split("|") : ["", ""];
+    const r = await api(`/api/org/groups/${encodeURIComponent(gcState.groupId)}/sop/plan`, {
+      method: "POST",
+      body: JSON.stringify({ unlocked: true, goal, chatId: gcState.chatId, provider, modelId }),
+    });
+    await loadPlanRoleOptions();
+    gcSopState.plan = r.plan;
+    gcSopState.planRisk = r.risk;
+    gcSopState.plannedBy = r.model;
+    renderPlanPreview();
+    toast(r.needsConfirm ? "计划已生成，含敏感操作需确认后启动" : "计划已生成，可直接启动", r.needsConfirm ? "warn" : "ok");
+  } catch (e) {
+    renderPlanPreview(); // 失败时恢复上一次的计划/空态，别停在骨架上
+    toast(`生成失败：${e.message}`, "err");
+  } finally {
+    gcSopState.busy = false;
+    planSetGenerating(false);
+  }
+}
+
+function renderPlanPreview() {
+  const box = $("#planPreview");
+  if (!box) return;
+  const plan = gcSopState.plan;
+  if (!plan) {
+    box.innerHTML = '<div class="plan-empty">填写目标后点「生成计划」，AI 会拆解阶段并匹配员工</div>';
+    return;
+  }
+  const risk = gcSopState.planRisk || { risky: false, reasons: [] };
+  const emps = planEmployees();
+  const opts = emps.map((e) => `<option value="${esc(e.id)}">${esc(e.name)} · ${esc(e.role || "")}</option>`).join("");
+  const roleOpts = (planRoleOptions || []).map((r) =>
+    `<option value="${esc(r.id)}">${esc(r.label)}</option>`).join("");
+  let html = "";
+  if (plan.note) html += `<div class="plan-note"><svg class="icon"><use href="#i-info"/></svg>${esc(plan.note)}</div>`;
+  if (Array.isArray(plan.warnings) && plan.warnings.length)
+    html += `<div class="plan-warn">校验提示：${esc(plan.warnings.join("；"))}</div>`;
+  if (risk.risky) html += `<div class="plan-risk"><svg class="icon"><use href="#i-alert"/></svg>含敏感操作：${esc(risk.reasons.join("；"))}</div>`;
+  html += (plan.steps || []).map((s, i) => {
+    const risky = (risk.riskySteps || []).includes(i);
+    return `<div class="plan-step ${risky ? "risky" : ""}">
+      <div class="plan-step-head">
+        <span class="plan-step-no">${i + 1}</span>
+        <input class="plan-step-name" value="${esc(s.name)}" onchange="planStepEdit(${i},'name',this.value)" placeholder="阶段名" maxlength="80">
+        ${risky ? '<span class="plan-risk-tag">敏感</span>' : ""}
+        <button class="icon-btn" title="上移" ${i === 0 ? "disabled" : ""} onclick="planStepMove(${i},-1)"><svg class="icon"><use href="#i-chevron" style="transform:rotate(-90deg)"/></svg></button>
+        <button class="icon-btn" title="下移" onclick="planStepMove(${i},1)"><svg class="icon"><use href="#i-chevron" style="transform:rotate(90deg)"/></svg></button>
+        <button class="icon-btn" title="删除阶段" onclick="planStepRemove(${i})"><svg class="icon"><use href="#i-trash"/></svg></button>
+      </div>
+      <div class="plan-step-fields">
+        <label>负责人 <select onchange="planStepEdit(${i},'assignee',this.value)"><option value="">按岗位自动选人</option>${opts.replace(`value="${esc(s.assignee)}"`, `value="${esc(s.assignee)}" selected`)}</select></label>
+        <label>岗位 <select onchange="planStepEdit(${i},'role',this.value)"><option value="">不指定</option>${roleOpts.replace(`value="${esc(s.role)}"`, `value="${esc(s.role)}" selected`)}</select></label>
+      </div>
+      <textarea class="plan-step-inst" onchange="planStepEdit(${i},'instruction',this.value)" placeholder="具体指令：输入、动作、产出" rows="2">${esc(s.instruction)}</textarea>
+      <input class="plan-step-accept" value="${esc(s.acceptance || "")}" onchange="planStepEdit(${i},'acceptance',this.value)" placeholder="验收标准（选填）" maxlength="1000">
+    </div>`;
+  }).join("");
+  html += `<div class="plan-actions">
+    <button class="btn" id="planRegenBtn" onclick="generatePlan()"><svg class="icon"><use href="#i-refresh"/></svg>重新生成</button>
+    <button class="btn primary" id="planConfirmBtn" onclick="confirmDynamicStart()"><svg class="icon"><use href="#i-zap"/></svg>${risk.risky ? "确认敏感操作并启动" : "直接启动"}</button>
+  </div>`;
+  box.innerHTML = html;
+}
+
+function planStepEdit(i, key, value) {
+  if (!gcSopState.plan?.steps?.[i]) return;
+  gcSopState.plan.steps[i][key] = value;
+  if (key === "assignee" || key === "instruction") {
+    const employees = planEmployees();
+    gcSopState.planRisk = assessPlanRiskLocal(gcSopState.plan.steps, employees);
+    renderPlanPreview();
+  }
+}
+
+/** AI 编排：拿活跃员工列表（群聊页可能未加载 orgData，多来源兜底） */
+function planEmployees() {
+  const all = companyData?.employees || employeesCache || orgData?.employees || [];
+  return (Array.isArray(all) ? all : []).filter((e) => e.status !== "archived");
+}
+
+function assessPlanRiskLocal(steps, employees) {
+  const patterns = [/rm\s+-[rf]{1,2}\b/i, /git\s+push\b/i, /git\s+reset\s+--hard/i, /curl\s+[^\n]*-X\s*(post|put|delete)/i, /wget\s/i, /sudo\b/i, /drop\s+table/i, /truncate\s+table/i, /delete\s+from/i, /删除.{0,12}(会话|数据库|全部|所有)/i, /清空.{0,12}(数据库|会话)/i, /shutdown\b/i, /poweroff\b/i, /kill\s+-9\b/i, /npm\s+publish\b/i, /brew\s+install/i, /apt(-get)?\s+(install|remove)/i];
+  const riskySteps = [], reasons = [];
+  (steps || []).forEach((s, i) => {
+    const rs = [];
+    const text = `${s.name || ""} ${s.instruction || ""} ${s.acceptance || ""}`;
+    const hit = patterns.find((re) => re.test(text));
+    if (hit) rs.push(`指令含敏感操作（${hit.source}）`);
+    const emp = employees.find((e) => e.id === s.assignee);
+    if (emp?.permissions?.commands === "full") rs.push("员工拥有完整命令权限");
+    if (emp?.permissions?.network === "allow") rs.push("员工拥有无限制网络权限");
+    if (rs.length) { riskySteps.push(i); reasons.push(`第 ${i + 1} 步「${s.name || "未命名"}」：${rs.join("；")}`); }
+  });
+  return { risky: riskySteps.length > 0, riskySteps, reasons };
+}
+
+function planStepMove(i, dir) {
+  const steps = gcSopState.plan?.steps;
+  if (!steps) return;
+  const j = i + dir;
+  if (j < 0 || j >= steps.length) return;
+  [steps[i], steps[j]] = [steps[j], steps[i]];
+  renderPlanPreview();
+}
+function planStepRemove(i) {
+  if (!gcSopState.plan?.steps) return;
+  gcSopState.plan.steps.splice(i, 1);
+  gcSopState.planRisk = assessPlanRiskLocal(gcSopState.plan.steps, planEmployees());
+  renderPlanPreview();
+}
+
+async function confirmDynamicStart() {
+  if (gcSopState.busy || !gcSopState.plan) return;
+  gcSopState.busy = true; // 先占住，避免确认弹窗打开期间重复点击
+  const btn = $("#planConfirmBtn");
+  const btnHtml = btn?.innerHTML || "";
+  const risk = gcSopState.planRisk || { risky: false };
+  let confirmed = false;
+  if (risk.risky) {
+    // 不用浏览器原生 confirm：嵌入式窗口会静默拦截，点了像没反应
+    confirmed = await appConfirm({
+      title: "确认敏感操作",
+      subtitle: "此计划含敏感步骤，确认后才会派发给员工执行",
+      message: (risk.reasons || ["含敏感操作"]).join("；"),
+      detail: `共 ${gcSopState.plan.steps?.length || 0} 个阶段 · 编排模型 ${gcSopState.plannedBy || "系统默认"}`,
+      tone: "warn",
+      icon: "alert",
+      okText: "确认并启动",
+      safe: false,
+    });
+    if (!confirmed) { gcSopState.busy = false; return; }
+  }
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="plan-spinner"></span>正在启动…'; }
+  try {
+    const r = await api(`/api/org/groups/${encodeURIComponent(gcState.groupId)}/sop`, {
+      method: "POST",
+      body: JSON.stringify({
+        unlocked: true, action: "start", mode: "dynamic",
+        plan: gcSopState.plan, plannedBy: gcSopState.plannedBy || "manual",
+        confirmed, chatId: gcState.chatId,
+      }),
+    });
+    syncSopRuns(r.runs || (r.run ? [r.run] : []));
+    gcSopState.activeRunId = r.run.id;
+    gcSopState.run = r.run;
+    gcSopState.selectedStep = null;
+    closeSopStart();
+    $("#planGoalInput").value = "";
+    gcSopRender();
+    toast(`AI 编排已启动「${r.run.templateName}」，第一阶段已派活`, "ok");
+  } catch (e) {
+    toast(e.message, "err");
+  } finally {
+    gcSopState.busy = false;
+    if (btn) { btn.disabled = false; btn.innerHTML = btnHtml; }
+  }
+}
 
 function renderSopTemplates() {
   const list = $("#sopTemplateList");
@@ -7116,6 +8287,37 @@ async function submitMessage() {
 }
 
 // ---------- 自主工作 ----------
+const TRIGGER_DAY_LABELS = ["日", "一", "二", "三", "四", "五", "六"];
+let triggerSelectedDays = [1, 2, 3, 4, 5]; // 默认工作日
+
+/** 星期数组的可读标签：空/全选 → 每天；工作日/周末单独称呼 */
+function trgDayLabel(days) {
+  const d = (Array.isArray(days) ? days.map(Number) : []).filter((x) => x >= 0 && x <= 6);
+  if (!d.length || d.length === 7) return "每天";
+  if (d.length === 5 && [1, 2, 3, 4, 5].every((x) => d.includes(x))) return "工作日";
+  if (d.length === 2 && d.includes(0) && d.includes(6)) return "周末";
+  return `周${[...new Set(d)].sort((a, b) => a - b).map((x) => TRIGGER_DAY_LABELS[x]).join("、")}`;
+}
+/** 定时规则的一行摘要：列表与员工工作台共用 */
+function trgScheduleText(t) {
+  if (t.type === "window")
+    return `${trgDayLabel(t.days)} ${esc(t.startTime || "09:00")}–${esc(t.endTime || "18:00")} · 每 ${t.intervalMin} 分钟`;
+  if (t.type === "interval") return `每 ${t.intervalMin} 分钟`;
+  if (t.type === "once") return "一次性";
+  return esc(t.cron || "自定义");
+}
+function renderTriggerDays() {
+  const box = $("#triggerDays");
+  if (!box) return;
+  box.innerHTML = TRIGGER_DAY_LABELS.map((label, i) =>
+    `<button type="button" class="trg-day ${triggerSelectedDays.includes(i) ? "on" : ""}" data-day="${i}" title="${i === 0 ? "周日" : "周" + label}" onclick="toggleTriggerDay(${i})">${label}</button>`).join("");
+}
+function toggleTriggerDay(day) {
+  const at = triggerSelectedDays.indexOf(day);
+  if (at >= 0) triggerSelectedDays.splice(at, 1); else triggerSelectedDays.push(day);
+  renderTriggerDays();
+}
+
 async function loadTriggers() {
   await loadCompany();
   const triggers = companyData.triggers || [];
@@ -7125,7 +8327,7 @@ async function loadTriggers() {
     const modelTag = (t.model || t.dispatchModel)
       ? `<div class="trg-model-tags">${t.model ? `<span class="trg-tag run" title="任务运行模型">${icon("zap")}${esc(t.model.split("|").pop())}</span>` : ""}${t.dispatchModel ? `<span class="trg-tag dispatch" title="派生会话模型">${icon("external")}${esc(t.dispatchModel.split("|").pop())}</span>` : ""}</div>`
       : "";
-    return `<div class="trigger-item"><div class="trigger-info"><h4>${icon("zap")} ${esc(t.name)}</h4><div class="t-meta">员工 ${esc(empName(t.employeeId))} · ${t.type === "interval" ? `每 ${t.intervalMin} 分钟` : t.type === "once" ? "一次性" : esc(t.cron)} · 已运行 ${t.runCount || 0}${t.maxRuns ? "/" + t.maxRuns : ""} 次 · 上次 ${t.lastRunAt ? esc(t.lastRunAt.slice(5, 16).replace("T", " ")) : "从未"}</div>${modelTag}</div><label class="switch"><input type="checkbox" ${t.enabled ? "checked" : ""} onchange="toggleTrigger('${esc(t.id)}',this.checked)"><span class="slider"></span></label><div class="trigger-actions"><button class="btn btn-sm" onclick="fireTrigger('${esc(t.id)}')">${icon("zap")}立即运行</button><button class="btn btn-sm" onclick="openTriggerModal('${esc(t.id)}')">${icon("sliders")}编辑</button><button class="btn btn-sm danger" onclick="deleteTrigger('${esc(t.id)}')">${icon("trash")}</button></div></div>`;
+    return `<div class="trigger-item"><div class="trigger-info"><h4>${icon("zap")} ${esc(t.name)}</h4><div class="t-meta">员工 ${esc(empName(t.employeeId))} · ${trgScheduleText(t)} · 已运行 ${t.runCount || 0}${t.maxRuns ? "/" + t.maxRuns : ""} 次 · 上次 ${t.lastRunAt ? esc(t.lastRunAt.slice(5, 16).replace("T", " ")) : "从未"}</div>${modelTag}</div><label class="switch"><input type="checkbox" ${t.enabled ? "checked" : ""} onchange="toggleTrigger('${esc(t.id)}',this.checked)"><span class="slider"></span></label><div class="trigger-actions"><button class="btn btn-sm" onclick="fireTrigger('${esc(t.id)}')">${icon("zap")}立即运行</button><button class="btn btn-sm" onclick="openTriggerModal('${esc(t.id)}')">${icon("sliders")}编辑</button><button class="btn btn-sm danger" onclick="deleteTrigger('${esc(t.id)}')">${icon("trash")}</button></div></div>`;
   }).join("") : `<div class="empty-state"><div class="empty-illustration">${icon("zap")}</div><h3>还没有自主工作</h3><p>把验证过的稳定任务设为定时自动开工</p><button class="btn primary" onclick="openTriggerModal()">${icon("plus")}新建自主工作</button></div>`;
   loadTaskTimeout();
 }
@@ -7172,9 +8374,14 @@ async function loadTriggerModelOptions() {
   return triggerModelOptions;
 }
 function onTriggerTypeChange() {
-  const once = $("#triggerType")?.value === "once";
+  const type = $("#triggerType")?.value;
+  const isWindow = type === "window";
   const row = $("#triggerIntervalRow");
-  if (row) row.style.display = once ? "none" : "";
+  if (row) row.style.display = type === "once" ? "none" : "";
+  const label = $("#triggerIntervalLabel");
+  if (label) label.innerHTML = isWindow ? '窗口内间隔（分钟）<span>在时段内每隔多久触发一次</span>' : "间隔（分钟）";
+  const winRow = $("#triggerWindowRow");
+  if (winRow) winRow.style.display = isWindow ? "" : "none";
 }
 async function openTriggerModal(id = "", employeeIdHint = "") {
   const t = (companyData?.triggers || []).find((x) => x.id === id);
@@ -7186,6 +8393,10 @@ async function openTriggerModal(id = "", employeeIdHint = "") {
   if (!t && employeeIdHint) $("#triggerEmployee").value = employeeIdHint;
   $("#triggerType").value = t?.type || "interval";
   onTriggerTypeChange();
+  triggerSelectedDays = Array.isArray(t?.days) && t.days.length ? [...t.days].map(Number) : [1, 2, 3, 4, 5];
+  renderTriggerDays();
+  $("#triggerStartTime").value = t?.startTime || "09:00";
+  $("#triggerEndTime").value = t?.endTime || "18:00";
   $("#triggerInterval").value = t?.intervalMin || 60;
   $("#triggerMaxRuns").value = t?.maxRuns || 0;
   $("#triggerTaskTitle").value = t?.taskTitle || "";
@@ -7205,8 +8416,10 @@ async function openTriggerModal(id = "", employeeIdHint = "") {
 }
 function closeTriggerModal() { $("#triggerModal").classList.add("hidden"); }
 async function submitTrigger() {
-  const payload = { unlocked: true, id: $("#triggerId").value || undefined, name: $("#triggerName").value.trim(), employeeId: $("#triggerEmployee").value, type: $("#triggerType").value, intervalMin: Number($("#triggerInterval").value), maxRuns: Number($("#triggerMaxRuns").value), taskTitle: $("#triggerTaskTitle").value.trim(), prompt: $("#triggerPrompt").value, enabled: $("#triggerEnabled").checked, model: $("#triggerRunModel")?.value || "", dispatchModel: $("#triggerDispatchModel")?.value || "" };
+  const payload = { unlocked: true, id: $("#triggerId").value || undefined, name: $("#triggerName").value.trim(), employeeId: $("#triggerEmployee").value, type: $("#triggerType").value, intervalMin: Number($("#triggerInterval").value), days: triggerSelectedDays.slice(), startTime: $("#triggerStartTime")?.value || "09:00", endTime: $("#triggerEndTime")?.value || "18:00", maxRuns: Number($("#triggerMaxRuns").value), taskTitle: $("#triggerTaskTitle").value.trim(), prompt: $("#triggerPrompt").value, enabled: $("#triggerEnabled").checked, model: $("#triggerRunModel")?.value || "", dispatchModel: $("#triggerDispatchModel")?.value || "" };
   if (!payload.name || !payload.taskTitle) { toast("请填写名称和任务标题", "err"); return; }
+  if (payload.type === "window" && !(payload.intervalMin >= 1)) { toast("请填写窗口内间隔（≥1 分钟）", "err"); return; }
+  if (payload.type === "window" && payload.startTime >= payload.endTime) { toast("结束时间需晚于开始时间", "err"); return; }
   try { await api("/api/org/triggers", { method: "POST", body: JSON.stringify(payload) }); toast("自主工作已保存", "ok"); closeTriggerModal(); refreshTriggerViews(); }
   catch (e) { toast(e.message, "err"); }
 }
@@ -7229,6 +8442,316 @@ async function deleteTrigger(id) {
   try { await api(`/api/org/triggers/${encodeURIComponent(id)}/delete`, { method: "POST", body: JSON.stringify({ unlocked: true }) }); toast("已删除", "ok"); refreshTriggerViews(); }
   catch (e) { toast(e.message, "err"); }
 }
+
+// ---------- 数据源管理：数据库网关（只读查询 + 审核 + 审计） ----------
+let dsCache = [];
+const DS_ENV_LABEL = { dev: "开发", test: "测试", prod: "生产" };
+const DS_ST_LABEL = { pending: "待审核", approved: "已放行", rejected: "已拒绝" };
+
+// 驱动状态：检测 mysql2/pg 是否已装到 Pi 根目录，缺失时可一键安装
+let dsDriverState = null;
+let dsDriverTimer = null;
+async function loadDbDrivers() {
+  const box = $("#dsDrivers");
+  if (!box) return;
+  try { dsDriverState = await api("/api/org/db-drivers"); }
+  catch { dsDriverState = null; }
+  renderDbDrivers();
+  // 安装中：轮询状态直到结束
+  if (dsDriverState?.install?.running) {
+    if (dsDriverTimer) clearInterval(dsDriverTimer);
+    dsDriverTimer = setInterval(pollDbDriverInstall, 1500);
+  } else if (dsDriverTimer) {
+    clearInterval(dsDriverTimer); dsDriverTimer = null;
+  }
+}
+
+function renderDbDrivers() {
+  const box = $("#dsDrivers");
+  if (!box || !dsDriverState) { if (box) box.innerHTML = ""; return; }
+  const drivers = dsDriverState.drivers || [];
+  const inst = dsDriverState.install || {};
+  const missing = drivers.filter((d) => !d.installed);
+  const rows = drivers.map((d) => `
+    <div class="ds-driver ${d.installed ? "ok" : "missing"}">
+      <span class="ds-driver-dot"></span>
+      <b>${esc(d.label)}</b><code>${esc(d.pkg)}</code>
+      <span class="ds-driver-st">${d.installed ? "已安装" : "未安装"}</span>
+      ${d.installed ? "" : `<button class="btn btn-sm" onclick="installDbDrivers(['${esc(d.name)}'])" ${inst.running ? "disabled" : ""}>安装</button>`}
+    </div>`).join("");
+  box.innerHTML = `
+    <div class="ds-driver-head">
+      <span>${icon("database")} <b>数据库驱动</b>${missing.length ? ` · ${missing.length} 个缺失，装到 Pi 根目录` : " · 全部就绪"}</span>
+      ${missing.length > 1 ? `<button class="btn btn-sm primary" onclick="installDbDrivers(null)" ${inst.running ? "disabled" : ""}>安装全部</button>` : ""}
+    </div>
+    <div class="ds-driver-list">${rows}</div>
+    ${inst.running ? `<div class="ds-driver-note loading">${icon("refresh")} 正在安装依赖，请稍候（通常几秒到几十秒）…</div>`
+      : inst.finishedAt ? `<div class="ds-driver-note ${inst.ok ? "ok" : "err"}">${inst.ok
+        ? `✓ 安装完成。动态驱动需重启服务后生效 → <button class="inline-link" onclick="openRestartModal()">立即重启</button>`
+        : `安装失败：${esc(inst.error || "未知错误")}`}</div>` : ""}`;
+}
+
+async function pollDbDriverInstall() {
+  try {
+    const st = await api("/api/org/db-drivers");
+    dsDriverState = st;
+    renderDbDrivers();
+    if (!st.install?.running && dsDriverTimer) { clearInterval(dsDriverTimer); dsDriverTimer = null; }
+  } catch {}
+}
+
+async function installDbDrivers(names) {
+  try {
+    const body = { drivers: names || (dsDriverState?.drivers || []).filter((d) => !d.installed).map((d) => d.name) };
+    await api("/api/org/db-drivers/install", { method: "POST", body: JSON.stringify(body) });
+    toast("已开始安装驱动", "ok");
+    await loadDbDrivers();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function loadDataSources() {
+  const box = $("#dsList");
+  if (!box) return;
+  loadDbDrivers();
+  box.innerHTML = `<div class="skeleton-line" style="margin:18px"></div>`;
+  try {
+    const d = await api("/api/org/data-sources");
+    dsCache = d.sources || [];
+  } catch (e) { toast(e.message, "err"); dsCache = []; }
+  if (!dsCache.length) {
+    box.innerHTML = `<div class="empty-state"><div class="empty-illustration">${icon("database")}</div><h3>还没有数据源</h3><p>添加后需逐条审核；员工任务通过 MCP 工具只读查询</p><button class="btn primary" onclick="openDataSourceModal()">${icon("plus")}新增数据源</button></div>`;
+    return;
+  }
+  box.innerHTML = dsCache.map((s) => {
+    const st = DS_ST_LABEL[s.status] || s.status;
+    const canQuery = s.status === "approved" && !(s.env === "prod" && !s.autoAllow);
+    const conn = s.type === "sqlite" ? (s.config?.file || "—") : `${s.config?.host || "—"}:${s.config?.port || ""}/${s.config?.database || ""}`;
+    return `<div class="ds-card ${esc(s.status)}">
+      <div class="ds-card-head">
+        <div class="ds-card-title"><span class="ds-type">${esc(s.type)}</span><b>${esc(s.name)}</b><span class="ds-env ${esc(s.env)}">${esc(DS_ENV_LABEL[s.env] || s.env)}</span><span class="ds-st ${esc(s.status)}">${esc(st)}</span></div>
+        <div class="ds-card-actions">
+          <button class="btn btn-sm" data-dstest-btn="${esc(s.id)}" onclick="testDataSource('${esc(s.id)}')" title="测试连接：只执行 SELECT 1，不读取业务数据">${icon("plug")}测试连接</button>
+          <button class="btn btn-sm" onclick="openDbQuery('${esc(s.id)}')" ${canQuery ? "" : "disabled title='需审核通过；生产库需审核时放行'"}>${icon("terminal")}查询</button>
+          <button class="btn btn-sm" onclick="openDataSourceModal('${esc(s.id)}')">${icon("sliders")}编辑</button>
+          <button class="btn btn-sm danger" onclick="deleteDataSource('${esc(s.id)}')">${icon("trash")}</button>
+        </div>
+      </div>
+      <div class="ds-card-body">
+        <p>${esc(s.description || "（无说明）")}</p>
+        <div class="ds-meta"><span>${icon("server")}${esc(conn)}</span><span>${icon("list")}最多 ${s.maxRows} 行</span><span>${icon("clock")}${s.timeoutMs}ms</span><span>${icon("shield")}${s.whitelistTables?.length ? `白名单 ${esc(s.whitelistTables.join(", "))}` : "不限表"}</span></div>
+        <div class="ds-test-result" data-dstest="${esc(s.id)}"></div>
+        <div class="ds-notify-row">
+          <label class="ds-notify-toggle"><input type="checkbox" ${s.notify !== false ? "checked" : ""} onchange="toggleDsNotify('${esc(s.id)}', this.checked)"> SQL 监控通知 <span>${s.notify !== false ? "已开启" : "已关闭"}</span></label>
+          <label class="ds-notify-sec" title="右侧浮动消息保留时长（1-300 秒）">显示 <input type="number" min="1" max="300" step="1" value="${Number(s.notifySeconds) || 10}" data-dssec="${esc(s.id)}" onchange="setDsNotifySeconds('${esc(s.id)}', this.value)"> 秒</label>
+        </div>
+        ${s.review ? `<div class="ds-review">审核：${esc(s.review.decision === "approve" ? "通过" : "拒绝")} · ${esc(s.review.by)} · ${esc(fmtTime(s.review.at))}${s.review.note ? ` · ${esc(s.review.note)}` : ""}${s.review.autoAllow ? " · 已放行自动查询" : ""}</div>` : ""}
+      </div>
+      ${s.status === "pending" ? `<div class="ds-review-bar"><span>配置已变更，需要重新审核后才能使用</span><button class="btn btn-sm" onclick="reviewDataSource('${esc(s.id)}','reject')">拒绝</button><label class="ds-auto"><input type="checkbox" id="dsAuto_${esc(s.id)}"> 自动放行查询</label><button class="btn primary btn-sm" onclick="reviewDataSource('${esc(s.id)}','approve')">审核通过</button></div>` : ""}
+      ${s.status === "approved" ? `<div class="ds-review-bar done"><span>${s.env === "prod" && !s.autoAllow ? "生产库未放行查询：员工任务不能查此库" : "已放行：员工任务可通过 MCP 工具查询"}</span><button class="btn btn-sm" onclick="reviewDataSource('${esc(s.id)}','reject')">撤销放行</button></div>` : ""}
+    </div>`;
+  }).join("");
+}
+
+function dsConnFields(type, cfg = {}) {
+  if (type === "sqlite") return `<div class="form-row"><label>数据库文件路径（服务端路径）</label><input type="text" id="dsFile" value="${esc(cfg.file || "")}" placeholder="/Users/.../data.db"></div>`;
+  if (type === "clickhouse") return `<div class="form-row"><label>HTTP 地址</label><input type="text" id="dsHost" value="${esc(cfg.host || "")}" placeholder="http://127.0.0.1:8123"></div>
+    <div class="form-row ds-row-2"><div><label>用户名</label><input type="text" id="dsUser" value="${esc(cfg.user || "")}"></div><div><label>密码 / 环境变量名</label><input type="text" id="dsPassword" placeholder="明文或 env:PI_XXX_ENV"></div></div>
+    <p class="ds-form-tip">若填 <code>env:PI_CH_PASSWORD</code>，服务端会从环境变量读取，配置里不留明文。</p>`;
+  return `<div class="form-row ds-row-3"><div><label>主机</label><input type="text" id="dsHost" value="${esc(cfg.host || "")}" placeholder="127.0.0.1"></div><div><label>端口</label><input type="number" id="dsPort" value="${esc(cfg.port || (type === "postgres" ? "5432" : "3306"))}"></div><div><label>库名</label><input type="text" id="dsDatabase" value="${esc(cfg.database || "")}"></div></div>
+    <div class="form-row ds-row-2"><div><label>用户名</label><input type="text" id="dsUser" value="${esc(cfg.user || "")}"></div><div><label>密码 / 环境变量名</label><input type="text" id="dsPassword" placeholder="明文或 env:PI_XXX_ENV"></div></div>`;
+}
+function dsOnTypeChange() { const el = $("#dsConn"); if (el) el.innerHTML = dsConnFields($("#dsType").value); }
+
+function openDataSourceModal(id = "") {
+  const s = dsCache.find((x) => x.id === id);
+  $("#dsId").value = s?.id || "";
+  $("#dsModalTitle").textContent = s ? "编辑数据源" : "新增数据源";
+  $("#dsModalSub").textContent = s ? "修改连接信息后会自动回到待审核" : "保存后状态为「待审核」，审核通过才允许查询";
+  $("#dsName").value = s?.name || "";
+  $("#dsType").value = s?.type || "sqlite";
+  $("#dsEnv").value = s?.env || "dev";
+  $("#dsTables").value = (s?.whitelistTables || []).join(", ");
+  $("#dsMaxRows").value = s?.maxRows || 1000;
+  $("#dsTimeout").value = s?.timeoutMs || 30000;
+  $("#dsDesc").value = s?.description || "";
+  $("#dsNotify").checked = s?.notify !== false;
+  $("#dsNotifySeconds").value = Number(s?.notifySeconds) || 10;
+  dsOnTypeChange();
+  if (s) {
+    // 密码一律用占位回显，不把真实密文写回前端（脱敏串也不作为新值提交）
+    const cfg = { ...(s.config || {}) };
+    if (cfg.password) cfg.password = "";
+    if (s.type === "sqlite") { const el = $("#dsFile"); if (el) el.value = cfg.file || ""; }
+    else {
+      const host = $("#dsHost"); if (host) host.value = cfg.host || "";
+      const user = $("#dsUser"); if (user) user.value = cfg.user || "";
+      const port = $("#dsPort"); if (port) port.value = cfg.port || "";
+      const database = $("#dsDatabase"); if (database) database.value = cfg.database || "";
+    }
+  }
+  $("#dataSourceModal").classList.remove("hidden");
+}
+function closeDataSourceModal() { $("#dataSourceModal")?.classList.add("hidden"); }
+
+function dsCollectConfig() {
+  const type = $("#dsType").value;
+  const val = (id) => $(id)?.value?.trim() || "";
+  const cfg = {};
+  if (type === "sqlite") cfg.file = val("#dsFile");
+  else {
+    cfg.host = val("#dsHost"); cfg.user = val("#dsUser");
+    const pwd = val("#dsPassword");
+    if (pwd.startsWith("env:")) cfg.passwordRef = pwd.slice(4).trim();
+    else if (pwd) cfg.password = pwd;
+    if (type !== "clickhouse") { cfg.port = Number(val("#dsPort")) || undefined; cfg.database = val("#dsDatabase"); }
+  }
+  return cfg;
+}
+async function submitDataSource() {
+  const id = $("#dsId").value;
+  const name = $("#dsName").value.trim();
+  if (!name) { toast("请填写数据源名称", "warn"); return; }
+  const body = {
+    name, type: $("#dsType").value, env: $("#dsEnv").value,
+    description: $("#dsDesc").value.trim(), config: dsCollectConfig(),
+    whitelistTables: $("#dsTables").value.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
+    maxRows: Number($("#dsMaxRows").value) || 1000, timeoutMs: Number($("#dsTimeout").value) || 30000,
+    notify: !!$("#dsNotify")?.checked,
+    notifySeconds: Math.min(300, Math.max(1, Number($("#dsNotifySeconds")?.value) || 10)),
+  };
+  const btn = $("#dsSaveBtn"); if (btn?.disabled) return; if (btn) btn.disabled = true;
+  try {
+    const url = id ? `/api/org/data-sources/${encodeURIComponent(id)}/update` : "/api/org/data-sources";
+    await api(url, { method: "POST", body: JSON.stringify({ ...body, unlocked: true }) });
+    closeDataSourceModal(); toast(id ? "已更新，连接信息有变更需重新审核" : "已添加，请审核后使用", "ok");
+    await loadDataSources();
+  } catch (e) { toast(e.message, "err"); }
+  finally { if (btn) btn.disabled = false; }
+}
+/** 一键切换数据源的 SQL 监控通知开关（只改 notify，不改连接信息，不会重新审核） */
+async function toggleDsNotify(id, checked) {
+  const s = dsCache.find((x) => x.id === id);
+  if (s) s.notify = checked;
+  try {
+    await api(`/api/org/data-sources/${encodeURIComponent(id)}/update`, {
+      method: "POST", body: JSON.stringify({ notify: checked, unlocked: true }),
+    });
+  } catch (e) {
+    if (s) s.notify = !checked;
+    toast(`开关保存失败：${e.message}`, "err");
+  }
+  loadDataSources();
+}
+/** 调整数据源的 SQL 浮动通知显示秒数（只改 notifySeconds，不触发重审） */
+async function setDsNotifySeconds(id, raw) {
+  const n = Math.min(300, Math.max(1, Number(raw) || 10));
+  const s = dsCache.find((x) => x.id === id);
+  const old = s?.notifySeconds || 10;
+  if (s) s.notifySeconds = n;
+  try {
+    await api(`/api/org/data-sources/${encodeURIComponent(id)}/update`, {
+      method: "POST", body: JSON.stringify({ notifySeconds: n, unlocked: true }),
+    });
+    toast(`显示时长已设为 ${n} 秒`, "ok");
+  } catch (e) {
+    if (s) s.notifySeconds = old;
+    toast(`时长保存失败：${e.message}`, "err");
+  }
+  loadDataSources();
+}
+async function reviewDataSource(id, decision) {
+  const autoAllow = decision === "approve" && !!$(`#dsAuto_${CSS.escape(id)}`)?.checked;
+  const note = await appConfirm({
+    title: decision === "approve" ? "审核通过数据源" : (dsCache.find((x) => x.id === id)?.status === "approved" ? "撤销放行" : "拒绝数据源"),
+    subtitle: dsCache.find((x) => x.id === id)?.name || id,
+    message: decision === "approve"
+      ? (autoAllow ? "通过后员工任务可自动查询该数据源；生产库请确认白名单表已配置。" : "通过后员工任务可查询该数据源；生产库仍需单独放行。")
+      : "该数据源将无法被查询，直到重新审核通过。",
+    input: { label: "审核备注（可选）", placeholder: "审核意见", value: "" },
+    okText: decision === "approve" ? "确认通过" : "确认", tone: decision === "approve" ? "info" : "warn", icon: "shield", safe: false,
+  });
+  if (note === false) return;
+  try {
+    await api(`/api/org/data-sources/${encodeURIComponent(id)}/review`, {
+      method: "POST", body: JSON.stringify({ unlocked: true, decision, note: String(note || ""), autoAllow }),
+    });
+    toast("审核已提交", "ok"); await loadDataSources();
+  } catch (e) { toast(e.message, "err"); }
+}
+async function deleteDataSource(id) {
+  if (!await appConfirm({ title: "删除数据源", message: "删除后员工任务将无法再查询该数据源，历史审计保留。", okText: "确认删除", tone: "danger", safe: false })) return;
+  try { await api(`/api/org/data-sources/${encodeURIComponent(id)}/delete`, { method: "POST", body: JSON.stringify({ unlocked: true }) }); toast("已删除", "ok"); await loadDataSources(); }
+  catch (e) { toast(e.message, "err"); }
+}
+
+/** 测试数据源连接：只跑固定 SELECT 1 探针，不读业务数据；结果直接显示在卡片内 */
+async function testDataSource(id) {
+  const btn = document.querySelector(`[data-dstest-btn="${id}"]`);
+  const box = document.querySelector(`[data-dstest="${id}"]`);
+  if (!box) return;
+  if (btn?.disabled) return;
+  if (btn) { btn.disabled = true; btn.classList.add("busy"); }
+  box.className = "ds-test-result testing";
+  box.innerHTML = `${icon("refresh")}正在连接…`;
+  try {
+    const d = await api(`/api/org/data-sources/${encodeURIComponent(id)}/test`, {
+      method: "POST", body: JSON.stringify({ unlocked: true }),
+    });
+    const r = d.result || {};
+    if (r.ok) {
+      box.className = "ds-test-result ok";
+      box.innerHTML = `${icon("circle-check")}<span>连接正常 · ${esc(r.durationMs)}ms <em>（SELECT 1 探针，未读取业务数据）</em></span>`;
+    } else {
+      box.className = "ds-test-result fail";
+      box.innerHTML = `${icon("circle-alert")}<span>连接失败 · ${esc(r.error || "未知错误")}</span>`;
+    }
+  } catch (e) {
+    box.className = "ds-test-result fail";
+    box.innerHTML = `${icon("circle-alert")}<span>测试失败 · ${esc(e.message)}</span>`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.classList.remove("busy"); }
+  }
+}
+
+let dbqSourceId = "";
+function openDbQuery(id = "") {
+  dbqSourceId = id || dsCache.find((s) => s.status === "approved")?.id || "";
+  const s = dsCache.find((x) => x.id === dbqSourceId);
+  $("#dbqTitle").textContent = s ? `查询 · ${s.name}` : "查询测试";
+  $("#dbqMeta").textContent = s ? `${s.type} · ${s.env} · 白名单 ${s.whitelistTables?.length ? s.whitelistTables.join(", ") : "不限"}` : "—";
+  $("#dbqResult").innerHTML = `<div class="chat-files-empty">输入只读 SQL 后点「执行查询」</div>`;
+  $("#dbQueryModal").classList.remove("hidden");
+}
+function closeDbQuery() { $("#dbQueryModal")?.classList.add("hidden"); }
+async function runDbQuery() {
+  const sql = $("#dbqSql").value.trim();
+  if (!sql) { toast("请输入 SQL", "warn"); return; }
+  const btn = $("#dbqRun"); if (btn?.disabled) return; if (btn) btn.disabled = true;
+  const out = $("#dbqResult");
+  out.innerHTML = `<div class="chat-files-empty">查询中…</div>`;
+  try {
+    const d = await api("/api/db/query", { method: "POST", body: JSON.stringify({ unlocked: true, dataSourceId: dbqSourceId, sql }) });
+    const cols = d.columns || [];
+    out.innerHTML = `<div class="dbq-summary">${d.rowCount} 行${d.truncated ? "（已截断）" : ""} · ${d.durationMs}ms · ${esc(d.dataSourceName)}</div>
+      <div class="dbq-table-wrap"><table class="dbq-table"><thead><tr>${cols.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${d.rows.map((r) => `<tr>${cols.map((c) => `<td>${esc(r[c] === null ? "—" : String(r[c]))}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  } catch (e) { out.innerHTML = `<div class="dbq-error">${esc(e.message)}</div>`; }
+  finally { if (btn) btn.disabled = false; }
+}
+async function openDbAudit() {
+  const box = $("#dbaBody"); if (!box) return;
+  box.innerHTML = `加载中…`;
+  $("#dbAuditModal").classList.remove("hidden");
+  try {
+    const d = await api("/api/db/audit");
+    const list = d.entries || [];
+    box.innerHTML = list.length ? list.map((e) => `<div class="dba-item ${e.ok ? "ok" : "fail"}">
+      <div class="dba-top"><span class="dba-ev">${esc(e.event)}</span><b>${esc(e.name || e.dataSourceId || "—")}</b><span class="dba-actor">${esc(e.actor || "—")}</span><time>${esc(fmtTime(e.at))}</time></div>
+      <div class="dba-detail">${esc(e.sql || e.note || e.error || "")}</div>
+      ${e.rowCount !== undefined ? `<div class="dba-meta">${e.rowCount} 行 · ${e.durationMs}ms · ${e.env}${e.truncated ? " · 已截断" : ""}</div>` : ""}
+    </div>`).join("") : `<div class="empty-state"><h3>暂无审计记录</h3></div>`;
+  } catch (e) { box.innerHTML = `<div class="dbq-error">${esc(e.message)}</div>`; }
+}
+function closeDbAudit() { $("#dbAuditModal")?.classList.add("hidden"); }
 
 // ---------- 知识库 ----------
 async function loadKnowledge() {
@@ -7366,8 +8889,11 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if ($("#gcFiles") && !$("#gcFiles").classList.contains("hidden")) { gcCloseFiles(); return; }
     if ($("#msgCenterPanel") && !$("#msgCenterPanel").classList.contains("hidden")) closeMsgCenter();
+    else if ($("#groupInfoModal") && !$("#groupInfoModal").classList.contains("hidden")) closeGroupInfo();
+    else if ($("#groupModal") && !$("#groupModal").classList.contains("hidden")) closeGroupModal();
     else if (!$("#confirmModal").classList.contains("hidden")) resolveConfirm(false);
     else if (!$("#sopStartModal").classList.contains("hidden")) closeSopStart();
+    else if (!gcSopState.collapsed && $("#gcSopPanel")) { gcSopState.collapsed = true; gcSopRender(); }
     else if (gcState.host === "session" && !$("#sessionGroupHost")?.classList.contains("hidden")) closeGroupChat();
     else if (!$("#groupChatModal").classList.contains("hidden")) closeGroupChat();
     else if (!$("#commandModal").classList.contains("hidden")) closeCommandPalette();
@@ -7473,7 +8999,14 @@ function bfBubble(role, text, meta = "", rich = false) {
     <div class="chat-msg-text"></div></div>`;
   const el = wrap.querySelector(".chat-msg-text");
   if (rich) el.innerHTML = richMessage(text); else el.textContent = text;
-  bfMessages().appendChild(wrap);
+  // 与会话中心同理：思考占位先显示，SSE user_echo 才送来用户消息，
+  // 此时要把用户消息插到占位前面，保证「我 → 正在思考」的上下顺序。
+  const box = bfMessages();
+  if (role === "user" && bfState.thinkingEl?.isConnected && bfState.thinkingEl.parentNode === box) {
+    box.insertBefore(wrap, bfState.thinkingEl);
+  } else {
+    box.appendChild(wrap);
+  }
   bfScroll();
   return wrap;
 }
@@ -7705,7 +9238,11 @@ async function bfConnect(file) {
     es.addEventListener("message_end", (ev) => {
       const d = JSON.parse(ev.data);
       bfHideThinking(); // 收到结束事件即清理占位（正常/失败都走这里）
-      if (d.text && bfState.streamEl) bfState.streamEl.querySelector(".chat-msg-text").innerHTML = richMessage(d.text);
+      if (d.text && bfState.streamEl) {
+        const textEl = bfState.streamEl.querySelector(".chat-msg-text");
+        textEl.classList.add("rt-rendered");
+        textEl.innerHTML = richMessage(d.text);
+      }
       else if (!d.text && bfState.streamEl) bfState.streamEl.remove();
       if (d.usage) {
         bfState.usage = mergeUsages(bfState.usage, d.usage);
@@ -8529,6 +10066,27 @@ async function syncHibernateState() {
     const h = await api("/api/health");
     applyHibernateUI(!!h.hibernating);
   } catch {}
+}
+
+/** 后端发起休眠/唤醒（如合盖自动休眠）时由 SSE 驱动前端状态。
+ *  与手动 toggleHibernate 的差别：这里要主动关掉 chat SSE，避免子进程被关后弹「连接断开/出错了」。 */
+function applyRemoteHibernate(on, reason) {
+  applyHibernateUI(on);
+  if (on) {
+    if (chatES) { try { chatES.close(); } catch {} chatES = null; }
+    chatSetStatus("warn", "休眠中");
+    const badge = $("#chatModelBadge");
+    if (badge) { badge.textContent = "休眠中"; badge.classList.remove("hidden"); }
+    toast(reason === "合盖自动" ? "检测到合盖，Pi 已休眠，资源已释放" : "Pi 已进入休眠", "info");
+  } else {
+    // 唤醒后补建当前打开的会话连接（休眠期间只看历史、未建 SSE）
+    if (chatFile) {
+      try {
+        const cur = sessionsCache.find((s) => s.file === chatFile);
+        viewSession(chatFile, cur ? (cur.name || cur.title) : chatSessionName);
+      } catch {}
+    }
+  }
 }
 
 async function toggleHibernate() {
